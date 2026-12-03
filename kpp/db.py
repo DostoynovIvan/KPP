@@ -252,7 +252,7 @@ class FirebirdRepo:
                    rect: str = "") -> Visit:
         with self._conn() as conn:
             cur = conn.cursor()
-            cur.execute("select gen_id(GEN_KPP_VISITS_ID, 1)")
+            cur.execute("select gen_id(GEN_KPP_VISITS_ID, 1) from rdb$database")
             vid = cur.fetchone()[0]
             cur.execute(
                 "insert into KPP_VISITS (ID, PLATE, CAR_ID, SOURCE, ENTRY_TS, "
@@ -354,7 +354,7 @@ class FirebirdRepo:
                   plate: str = "", detail: str = "") -> Event:
         with self._conn() as conn:
             cur = conn.cursor()
-            cur.execute("select gen_id(GEN_KPP_EVENTS_ID, 1)")
+            cur.execute("select gen_id(GEN_KPP_EVENTS_ID, 1) from rdb$database")
             eid = cur.fetchone()[0]
             cur.execute(
                 "insert into KPP_EVENTS (ID, TS, KIND, CP, ACTOR, PLATE, DETAIL) "

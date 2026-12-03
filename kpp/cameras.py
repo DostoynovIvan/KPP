@@ -116,8 +116,10 @@ class MockSource(FrameSource):
 
     def _make(self) -> bytes:
         cv2 = self._cv2
+        import numpy as np
         t = time.time()
-        frame = cv2.rectangle((255, 255, 255) * 3, (40, 40, 40), (600, 320), -1)
+        frame = np.full((360, 640, 3), 255, dtype=np.uint8)
+        cv2.rectangle(frame, (40, 40), (600, 320), (40, 40, 40), -1)
         cv2.putText(frame, self.label, (40, 100),
                     cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 0, 0), 3)
         cv2.putText(frame, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)),
