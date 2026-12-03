@@ -1,0 +1,13 @@
+[Unit]
+Description=KPP barrier control service (jarvis)
+After=network-online.target
+
+[Service]
+WorkingDirectory=/home/ivan/.openclaw/workspace/kpp
+Environment=KPP_CONFIG=/home/ivan/.openclaw/workspace/kpp/config.json
+ExecStart=/home/ivan/.miniforge/bin/python3.14 -m kpp.main
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

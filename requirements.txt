@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+pydantic
+httpx
+opencv-python-headless
+numpy
+pillow
+firebirdsql
+python-docx
+reportlab
+pytest

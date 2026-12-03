@@ -1,0 +1,293 @@
+# -*- coding: utf-8 -*-
+"""Движок событий КПП. Чистая логика без I/O: часы injectable, действия — через callback.
+
+Состояния чекпоинта:
+  idle       — шлагбаум закрыт, ожидает
+  capturing  — сработал датчик «перед», ждём результат распознавания
+  open       — шлагбаум открыт, ждём датчик «после» (или watchdog)
+
+Действия (Action):
+  open   — открыть шлагбаум (relay open_relay ON)
+  close  — закрыть (relay close_relay ON; устройство и так автозакроет +30с)
+  alarm  — событие-тревога (в KPP_EVENTS, без команды реле)
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from .db import Repo
+from .plate import PlateResult
+
+
+@dataclass
+class CPCfg:
+    name: str
+    kind: str            # "entry" | "exit"
+    open_relay: int
+    close_relay: int
+    di_before: int
+    di_after: int
+    max_open_s: float = 120.0
+    dedupe_s: float = 2.0
+    capture_ttl_s: float = 30.0
+
+
+@dataclass
+class Action:
+    kind: str            # "open" | "close" | "alarm"
+    cp: str
+    relay: int = -1
+    on: bool = False
+    reason: str = ""
+    actor: str = ""
+    plate: str = ""
+
+
+class EventEngine:
+    def __init__(self, repo, cfgs: dict[str, CPCfg],
+                 clock: Callable[[], float] = time.time,
+                 auto_open: bool = False,
+                 on_action: Optional[Callable[[Action], None]] = None):
+        self.repo = repo
+        self.cfgs = cfgs
+        self.clock = clock
+        self.auto_open = auto_open
+        self.on_action = on_action
+        self.actions: list[Action] = []
+        self._st = {
+            name: {
+                "state": "idle",
+                "last_before_ts": 0.0,
+                "last_after_ts": 0.0,
+                "open_ts": 0.0,
+                "capture_ts": 0.0,
+                "pending_plate": None,
+                "actor": None,
+                "last_captured": None,   # PlateResult | None (для UI-рамки)
+                "last_plate_ts": 0.0,
+            }
+            for name in cfgs
+        }
+
+    # ------------------------------------------------------------------ helpers
+    def _emit(self, action: Action):
+        self.actions.append(action)
+        if self.on_action:
+            self.on_action(action)
+
+    def _log(self, kind: str, cp: str, actor: str = "", plate: str = "",
+             detail: str = ""):
+        self.repo.add_event(kind, cp=cp, actor=actor, plate=plate, detail=detail)
+
+    def _now(self, now: Optional[float]) -> float:
+        return float(now if now is not None else self.clock())
+
+    def _open(self, cp: str, now: float, source: str,
+              plate: Optional[str] = None):
+        cfg = self.cfgs[cp]
+        st = self._st[cp]
+        st["state"] = "open"
+        st["open_ts"] = now
+        st["pending_plate"] = None  # сбрасываем старый, чтобы не переносить
+        if plate:
+            st["pending_plate"] = plate
+        elif st.get("last_captured") and st["last_captured"].usable:
+            st["pending_plate"] = st["last_captured"].plate
+        st["actor"] = source
+        self._emit(Action("open", cp, relay=cfg.open_relay, on=True,
+                          reason=source, actor=source,
+                          plate=st["pending_plate"] or ""))
+
+    def _close(self, cp: str, source: str, alarm: bool = False):
+        cfg = self.cfgs[cp]
+        st = self._st[cp]
+        self._emit(Action("close", cp, relay=cfg.close_relay, on=True,
+                          reason=source, actor=source,
+                          plate=st["pending_plate"] or ""))
+        st["state"] = "idle"
+        st["pending_plate"] = None
+        if alarm:
+            self._emit(Action("alarm", cp, reason=source))
+
+    # ------------------------------------------------------------------ DI edges
+    def di_before(self, cp: str, now: Optional[float] = None) -> str:
+        """Edge на датчике «перед». -> статус обработки."""
+        now = self._now(now)
+        cfg = self.cfgs[cp]
+        st = self._st[cp]
+        if now - st["last_before_ts"] < cfg.dedupe_s:
+            return "deduped"
+        st["last_before_ts"] = now
+        if st["state"] == "open":
+            # шлагбаум уже открыт — новое срабатывание не открывает повторно
+            self._log("second_before_while_open", cp, detail="датчик «перед» при открытом")
+            st["capture_ts"] = 0.0
+            return "ignored_open"
+        st["state"] = "capturing"
+        st["capture_ts"] = now
+        st["last_captured"] = None
+        self._log("di_before", cp)
+        return "capturing"
+
+    def di_after(self, cp: str, now: Optional[float] = None) -> str:
+        """Edge на датчике «после» — подтверждение прохода."""
+        now = self._now(now)
+        cfg = self.cfgs[cp]
+        st = self._st[cp]
+        if now - st["last_after_ts"] < cfg.dedupe_s:
+            return "deduped"
+        st["last_after_ts"] = now
+        if st["state"] != "open":
+            self._log("stray_after", cp, detail="датчик «после» при закрытом шлагбауме")
+            return "stray"
+        plate = st["pending_plate"] or ""
+        actor = st["actor"] or "unknown"
+        cap = st.get("last_captured")
+        conf = cap.confidence if cap else 0.0
+        rect = ",".join(str(int(x)) for x in cap.rect) if cap and cap.rect else ""
+        if cfg.kind == "entry":
+            car = self.repo.find_car(plate) if plate else None
+            v = self.repo.open_visit(
+                plate, car.id if car else None, source=actor,
+                entry_ts=now, entry_cp=cp, confidence=conf, rect=rect)
+            self._log("passed_entry", cp, actor=actor, plate=plate,
+                      detail=f"visit#{v.id} {actor} conf={conf:.2f}")
+        else:
+            if plate:
+                v = self.repo.close_visit(plate, now, cp)
+                if v is not None:
+                    self._log("passed_exit", cp, actor=actor, plate=plate,
+                              detail=f"visit#{v.id} dur={v.duration_s:.0f}s")
+                else:
+                    self._log("orphan_exit", cp, actor=actor, plate=plate,
+                              detail="выезд без заезда (анти-passback)")
+            else:
+                self._log("exit_no_plate", cp, actor=actor,
+                          detail="проход на выезд без номера")
+        self._close(cp, source=f"passed:{cfg.kind}")
+        return "passed"
+
+    # ------------------------------------------------------------------ plates
+    def plate_result(self, cp: str, res: Optional[PlateResult],
+                     now: Optional[float] = None) -> str:
+        now = self._now(now)
+        st = self._st[cp]
+        cfg = self.cfgs[cp]
+        if st["state"] != "capturing":
+            if res is not None and res.usable:
+                st["last_captured"] = res
+                st["last_plate_ts"] = now
+            return "late"
+        if res is None or not res.usable:
+            st["state"] = "idle"
+            st["capture_ts"] = 0.0
+            self._log("no_plate", cp, detail="датчик сработал, номер не прочитан")
+            return "no_plate"
+        st["last_captured"] = res
+        st["last_plate_ts"] = now
+        if not self.auto_open:
+            # ручной режим: номер записан для UI, решение за оператором
+            self._log("captured", cp, plate=res.plate,
+                      detail=f"{res.country} conf={res.confidence:.2f} (ручной режим)")
+            st["state"] = "idle"
+            st["capture_ts"] = 0.0
+            return "captured_manual"
+        # auto-режим (фаза 4)
+        if cfg.kind == "entry":
+            car = self.repo.find_car(res.plate)
+            if car is not None and car.allowed:
+                self._open(cp, now, source="auto", plate=res.plate)
+                self._log("auto_open", cp, plate=res.plate,
+                          detail=f"{res.country} conf={res.confidence:.2f} car#{car.id}")
+                return "auto_opened"
+            self._log("rejected", cp, plate=res.plate,
+                      detail="номер не в базе или не разрешён — НЕ открываем (fail-closed)")
+            st["state"] = "idle"
+            st["capture_ts"] = 0.0
+            return "rejected"
+        else:
+            v = self.repo.find_open_visit(res.plate)
+            if v is not None:
+                self._open(cp, now, source="auto", plate=res.plate)
+                self._log("auto_open", cp, plate=res.plate,
+                          detail=f"выезд, visit#{v.id} conf={res.confidence:.2f}")
+                return "auto_opened"
+            self._log("exit_without_entry", cp, plate=res.plate,
+                      detail="выезд без заезда — НЕ открываем автоматически")
+            st["state"] = "idle"
+            st["capture_ts"] = 0.0
+            return "exit_without_entry"
+
+    # ------------------------------------------------------------------ manual
+    def manual_open(self, cp: str, actor: str, plate: Optional[str] = None,
+                    reason: str = "", now: Optional[float] = None) -> str:
+        now = self._now(now)
+        st = self._st[cp]
+        if st["state"] == "open":
+            self._log("manual_open_noop", cp, actor=actor, detail="уже открыт")
+            return "noop"
+        source = f"manual:{actor}"
+        self._open(cp, now, source=source, plate=(plate or "").strip().upper() or None)
+        self._log("manual_open", cp, actor=actor,
+                  plate=(plate or "").strip().upper(), detail=reason)
+        return "opened"
+
+    def manual_close(self, cp: str, actor: str, now: Optional[float] = None) -> str:
+        now = self._now(now)
+        st = self._st[cp]
+        if st["state"] != "open":
+            self._log("manual_close_noop", cp, actor=actor, detail="уже закрыт")
+            return "noop"
+        self._log("manual_close", cp, actor=actor,
+                  plate=st["pending_plate"] or "")
+        self._close(cp, source=f"manual:{actor}")
+        return "closed"
+
+    # ------------------------------------------------------------------ tick
+    def tick(self, now: Optional[float] = None) -> list[str]:
+        """Watchdog. Возвращает список сработавших алертов."""
+        now = self._now(now)
+        fired = []
+        for cp, st in self._st.items():
+            cfg = self.cfgs[cp]
+            if st["state"] == "open" and st["open_ts"] and \
+                    now - st["open_ts"] > cfg.max_open_s:
+                self._log("watchdog_open_timeout", cp, plate=st["pending_plate"] or "",
+                          detail=f"открыт > {cfg.max_open_s:.0f}s без подтверждения — автозакрытие")
+                self._close(cp, source="watchdog", alarm=True)
+                fired.append("watchdog_open_timeout")
+            elif st["state"] == "capturing" and st["capture_ts"] and \
+                    now - st["capture_ts"] > cfg.capture_ttl_s:
+                st["state"] = "idle"
+                st["capture_ts"] = 0.0
+                self._log("capture_timeout", cp,
+                          detail="нет результата распознавания за TTL")
+                fired.append("capture_timeout")
+        return fired
+
+    # ------------------------------------------------------------------ status
+    def status(self, now: Optional[float] = None) -> dict:
+        now = self._now(now)
+        out = {}
+        for cp, st in self._st.items():
+            cfg = self.cfgs[cp]
+            cap = st.get("last_captured")
+            out[cp] = {
+                "name": cp,
+                "kind": cfg.kind,
+                "state": st["state"],
+                "open_for_s": (now - st["open_ts"]) if st["state"] == "open" and st["open_ts"] else 0.0,
+                "pending_plate": st["pending_plate"],
+                "actor": st["actor"],
+                "last_before_ts": st["last_before_ts"],
+                "last_captured": (
+                    {"plate": cap.plate, "country": cap.country,
+                     "confidence": cap.confidence,
+                     "rect": list(cap.rect) if cap.rect else None,
+                     "ts": cap.ts}
+                    if cap else None),
+                "auto_open": self.auto_open,
+            }
+        return out

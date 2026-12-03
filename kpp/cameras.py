@@ -1,0 +1,142 @@
+# -*- coding: utf-8 -*-
+"""Источники кадров: RTSP (live, паттерн shlagbaum) и mock для dev/тестов."""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Optional, Tuple
+
+
+class FrameSource:
+    """(ts, jpeg_bytes) — свежайший кадр."""
+
+    name = ""
+
+    def latest(self) -> Tuple[float, Optional[bytes]]:
+        raise NotImplementedError
+
+    def ok(self) -> bool:
+        raise NotImplementedError
+
+
+class RTSPSource(FrameSource):
+    """Поток-граббер: тред consumes RTSP, хранит свежайший JPEG (паттерн
+    shlagbaum _cam_loop: reopen при read-fail, stale>30s -> reopen)."""
+
+    def __init__(self, url: str, width: int = 640, quality: int = 78):
+        import os
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+        self.name = url
+        self.url = url
+        self.width = width
+        self.quality = quality
+        self._lock = threading.Lock()
+        self._ts = 0.0
+        self._data: Optional[bytes] = None
+        self._err: Optional[str] = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        import cv2
+        cap = None
+        last_ts = 0.0
+        fail = 0
+        while not self._stop.is_set():
+            if cap is None or not cap.isOpened():
+                cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+                if not cap.isOpened():
+                    self._set(0.0, None, "capture-open-fail")
+                    time.sleep(3)
+                    continue
+                fail = 0
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                w = frame.shape[1]
+                if w > self.width:
+                    frame = cv2.resize(frame,
+                                       (self.width, int(frame.shape[0] * self.width / w)))
+                ok2, enc = cv2.imencode(".jpg", frame,
+                                        [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+                if ok2:
+                    self._set(time.time(), enc.tobytes(), None)
+                    last_ts = time.time()
+                    fail = 0
+            else:
+                fail += 1
+                if fail > 10:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    cap = None
+                    self._set(last_ts, None, "read-fail->reopen")
+                    time.sleep(1)
+            if last_ts and time.time() - last_ts > 30:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                cap = None
+                self._set(last_ts, None, "stale->reopen")
+                time.sleep(1)
+        try:
+            if cap:
+                cap.release()
+        except Exception:
+            pass
+
+    def _set(self, ts: float, data: Optional[bytes], err: Optional[str]):
+        with self._lock:
+            self._ts, self._data, self._err = ts, data, err
+
+    def latest(self) -> Tuple[float, Optional[bytes]]:
+        with self._lock:
+            return self._ts, self._data
+
+    def ok(self) -> bool:
+        with self._lock:
+            return self._err is None and self._ts > 0
+
+
+class MockSource(FrameSource):
+    """Детерминированный кадр 640x360 с подписью и тиком — для dev без сети."""
+
+    def __init__(self, label: str):
+        import cv2
+        self._cv2 = cv2
+        self.name = f"mock:{label}"
+        self.label = label
+        self._lock = threading.Lock()
+        self._ts = 0.0
+        self._data: Optional[bytes] = None
+        self._stop = threading.Event()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _make(self) -> bytes:
+        cv2 = self._cv2
+        t = time.time()
+        frame = cv2.rectangle((255, 255, 255) * 3, (40, 40, 40), (600, 320), -1)
+        cv2.putText(frame, self.label, (40, 100),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 0, 0), 3)
+        cv2.putText(frame, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)),
+                    (40, 180), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2)
+        cv2.rectangle(frame, (200, 140), (440, 190), (0, 0, 255), 2)
+        ok, enc = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        return enc.tobytes()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            with self._lock:
+                self._ts = time.time()
+                self._data = self._make()
+            self._stop.wait(0.5)
+
+    def latest(self) -> Tuple[float, Optional[bytes]]:
+        with self._lock:
+            return self._ts, self._data
+
+    def ok(self) -> bool:
+        with self._lock:
+            return self._data is not None
