@@ -15,17 +15,23 @@ AuditFn = Callable[[str, str, str, str], None]  # actor, cp, plate, detail
 
 
 class RelayManager:
+    """LIVE: импульсный режим по умолчанию (пульс pulse_ms, затем OFF) —
+    как триггеры ipCON (1000мс, сброс в 0). both записи в аудит."""
+
     def __init__(self, device, dry_run: bool = True,
                  allowed_coils: Optional[set] = None,
-                 on_audit: Optional[AuditFn] = None):
+                 on_audit: Optional[AuditFn] = None,
+                 pulse_ms: int = 1000):
         self.device = device          # ModbusDevice | None
         self.dry_run = dry_run
         self.allowed_coils = allowed_coils if allowed_coils is not None else {0, 1, 2, 3}
         self.on_audit = on_audit
+        self.pulse_ms = max(0, int(pulse_ms))
         self.calls: list[dict] = []   # журнал (в dev — и для тестов)
 
     def command(self, coil: int, on: bool, actor: str, cp: str = "",
                 plate: str = "", reason: str = "") -> dict:
+        import time as _time
         if coil not in self.allowed_coils:
             res = {"coil": coil, "on": on, "applied": False, "dry_run": self.dry_run,
                    "error": f"coil {coil} не в whitelist {sorted(self.allowed_coils)}"}
@@ -38,8 +44,15 @@ class RelayManager:
         else:
             try:
                 ok = self.device.write_coil(coil, on)
-                res = {"coil": coil, "on": on, "applied": ok, "dry_run": False,
-                       "error": None if ok else "modbus write fail"}
+                # импульс: ON -> задержка -> OFF (карта ждёт импульс, не latch)
+                ok_off = True
+                if ok and self.pulse_ms > 0:
+                    _time.sleep(self.pulse_ms / 1000.0)
+                    ok_off = self.device.write_coil(coil, False)
+                res = {"coil": coil, "on": on, "applied": bool(ok and ok_off),
+                       "dry_run": False,
+                       "error": None if (ok and ok_off) else
+                              ("modbus write fail" if not ok else "pulse OFF fail")}
             except Exception as e:  # noqa: BLE001 — аудит важнее
                 res = {"coil": coil, "on": on, "applied": False, "dry_run": False,
                        "error": repr(e)}
@@ -47,8 +60,8 @@ class RelayManager:
             kind = "relay_fail"
         else:
             kind = "relay"
-        detail = (f"coil{coil} {'ON' if on else 'OFF'} cp={cp} "
-                  f"{'DRY-RUN' if res['dry_run'] else ''} {reason or ''} "
+        detail = (f"coil{coil} PULSE{' ' + str(self.pulse_ms) + 'ms' if self.pulse_ms else ''} "
+                  f"cp={cp} {'DRY-RUN' if res['dry_run'] else ''} {reason or ''} "
                   f"{res['error'] or ''}")
         self.calls.append(res)
         log.info("relay: %s", detail)

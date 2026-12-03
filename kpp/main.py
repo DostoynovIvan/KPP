@@ -71,7 +71,8 @@ def build(config: dict):
         allowed |= {c["open_relay"], c["close_relay"]}
     relay = RelayManager(device=device, dry_run=dry_run, allowed_coils=allowed,
                          on_audit=lambda a, cp, pl, d: repo.add_event(
-                             "relay", cp=cp, actor=a, plate=pl, detail=d))
+                             "relay", cp=cp, actor=a, plate=pl, detail=d),
+                         pulse_ms=mb.get("pulse_ms", 1000))
 
     def _on_action(act):
         if act.kind in ("open", "close"):

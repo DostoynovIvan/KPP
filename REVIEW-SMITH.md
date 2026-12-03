@@ -204,3 +204,42 @@ LPR, не визиты); (б) FRAMEJPG — старые кадры, PII без �
   ожиданием), права на config.json, свободные DI4-7 под «положение
   шлагбаума». Вывод: pass/fail по пунктам чек-листа — вместо ручного
   галочного контроля.
+## 6. Must-fix (до LIVE)
+
+1. **UI-пароль по умолчанию «kpp-dev»** — main.py: `ui.get("pass", "kpp-dev")`.
+   В config.json секции ui нет. Мера: strong-пароль в config (0600), при
+   отсутствии — отказ от старта в prod (dev-режим — отдельно), `secrets.compare_digest`.
+2. **/api/mock/plate в prod** (webui.py) — пишет last_captured с conf 0.99
+   в живой движок; в фазе 4 это = авто-открытие шлагбаума по введённому
+   номеру. Мера: эндпоинт существует только при `dev_cams=true`/`recognizer=mock`.
+3. **Порог confidence для auto-open** (events.py auto-ветка) — сейчас
+   `car.allowed` без порога; мусорный номер с conf 0.40 и машиной в базе
+   (555 номеров, опечатка на 1 символ ≠ другой машины) откроет шлагбаум.
+   Мера: `min_confidence` в CPCfg/config (предложить 0.80, откалибровать
+   по shadow-статистике §5.2.2).
+4. **Залипающие ON-реле** (modbus.py FC5, events.py — только on=True).
+   Проверить на живой карте: импульсный режим OBEIDBA; при необходимости
+   — в RelayManager импульс ON→OFF (с задержкой) + аудит обеих записей.
+5. **XSS в webui.py** — innerHTML для plate/source; валидация plate в
+   OpenReq/MockPlateReq regex-ом (буквы АВЕКМНОРСТУХ + цифры + регион,
+   длина ≤ 9), CSRF-токен на POST.
+6. **Firebird SYSDBA для KPP** (db.py FirebirdRepo, config repo.user) —
+   выдать отдельного юзера с DML только на KPP_CARS/KPP_VISITS/KPP_EVENTS
+   (+генераторы), креды SYSDBA оставить только для scripts/import_db.py.
+7. **Изоляция .58 в сети** (3.1) — ACL 502/tcp → только IP jarvis, или
+   отдельный VLAN; плюс расследование хостов 15.0/24 и проверка, пишет ли
+   .58 DI из реестра (док устройства).
+8. **ui.host: 0.0.0.0 → 127.0.0.1** (или внутренний IP jarvis) в config.json;
+   проверить, что systemd-юнит не обходит это.
+9. **Аудит изменений** (3.7) — запись в KPP_EVENTS: upsert_car (кто, что
+   изменилось: allowed/driver), config-reload (dry_run, allowed_coils),
+   генерация отчёта (период, хэш §3.6).
+10. **Дебаунс DI + DI-положение шлагбаума** (2.2, 2.5) — rising edge
+    подтверждать 2 поллингами (DIPoller, main.py); запросить у OBEIDBA
+    контакт «положение» на свободные DI4-7 → ground truth для залипания
+    реле и обесточивания; max_open_s 120 → ≤60 с (согласовать с автозакрытием 30 с).
+
+К чек-листу (PLAN §4) добавить пунктом 0: «результаты healthcheck-скрипта
+(§5.2.3) — все pass».
+
+— Конец ревью. Смит, 2026-12-03.

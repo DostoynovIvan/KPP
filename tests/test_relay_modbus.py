@@ -80,12 +80,28 @@ def test_relay_dry_run_no_write():
     assert audits and "DRY-RUN" in audits[0][1]
 
 
-def test_relay_live_write():
+def test_relay_live_write_pulse():
     dev = FakeDevice()
-    rm = RelayManager(dev, dry_run=False, allowed_coils={0, 1, 2, 3})
+    rm = RelayManager(dev, dry_run=False, allowed_coils={0, 1, 2, 3}, pulse_ms=1)
     res = rm.command(2, True, actor="ui")
     assert res["applied"] is True
-    assert dev.writes == [(2, True)]
+    # импульс: ON, затем OFF (как триггеры ipCON)
+    assert dev.writes == [(2, True), (2, False)]
+
+
+def test_relay_pulse_off_fail():
+    class Dev:
+        def __init__(self):
+            self.n = 0
+
+        def write_coil(self, addr, on):
+            self.n += 1
+            return self.n == 1  # ON ок, OFF фейл
+
+    dev = Dev()
+    rm = RelayManager(dev, dry_run=False, allowed_coils={0, 1, 2, 3}, pulse_ms=1)
+    res = rm.command(2, True, actor="ui")
+    assert res["applied"] is False and "OFF" in res["error"]
 
 
 def test_relay_whitelist_blocks():
