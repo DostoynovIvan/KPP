@@ -94,13 +94,14 @@ def build(config: dict):
         elif url.startswith("http"):
             cams[name] = HTTPSource(url)
         else:
-            cams[name] = RTSPSource(url)
+            cams[name] = RTSPSource(url, width=1280, quality=82)
 
     # --- распознаватель (фаза 1: mock; DI пока не подключены)
     recognizer = MockRecognizer()
 
-    # --- DI-поллер (фаза 2: живой Modbus .58; пока отключён, сигналов нет)
-    if mb.get("enabled") and mb.get("poll_s") and not use_mock:
+    # --- DI-поллер (фаза 2: живой Modbus .58; включается явным di_poll=true
+    #     после монтажа датчиков; shadow-монитор отдельно логирует DI)
+    if mb.get("enabled") and mb.get("poll_s") and not use_mock and config.get("di_poll", False):
         from .modbus import ModbusDevice
         dev = ModbusDevice(host=mb["host"], port=mb.get("port", 502),
                            unit=mb.get("unit", 1))

@@ -146,6 +146,10 @@ class InMemoryRepo:
     def all_cars(self) -> list[Car]:
         return list(self._cars.values())
 
+    def delete_car(self, plate: str) -> bool:
+        plate = normalize_plate(plate)
+        return self._cars.pop(plate, None) is not None
+
     # ---- visits
     def open_visit(self, plate: str, car_id: Optional[int], source: str,
                    entry_ts: float, entry_cp: str, confidence: float = 0.0,
@@ -302,6 +306,14 @@ class FirebirdRepo:
                                created_ts=(cts or 0) / 1000.0,
                                updated_ts=(uts or 0) / 1000.0))
         return out
+
+    def delete_car(self, plate: str) -> bool:
+        plate = normalize_plate(plate)
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute("delete from KPP_CARS where PLATE=?", [plate])
+            conn.commit()
+            return cur.rowcount > 0
 
     # ---- visits
     def open_visit(self, plate: str, car_id: Optional[int], source: str,

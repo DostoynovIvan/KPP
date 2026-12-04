@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Web UI КПП (FastAPI): камеры + рамка номера, ручные кнопки, статус, проезды.
+"""Web UI КПП (FastAPI): камеры, кнопки, пропуска, база, проезды.
 
-Фаза 1: manual-режим (auto_open=false). Аутентификация: HTTP Basic.
+Аутентификация: HTTP Basic. Поток камер — от mediamtx :8554 (сторонний
+сервис; ONVIF не используется).
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 from .cameras import FrameSource
 from .db import Repo
 from .events import EventEngine
+from .plate import normalize_plate
 
 
 class AppState:
@@ -65,6 +67,17 @@ class PassReq(BaseModel):
     taxi: bool = False
 
 
+class CarReq(BaseModel):
+    plate: str
+    driver: str = ""
+    org: str = ""
+    pass_no: str = ""
+    region: str = "RU"
+    allowed: bool = True
+    notes: str = ""
+    valid_until: float = 0.0
+
+
 HTML = """<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
 <title>КПП — управление</title>
@@ -72,10 +85,15 @@ HTML = """<!doctype html>
 <style>
  body{font-family:system-ui,sans-serif;background:#10141a;color:#e8edf4;margin:0;padding:16px}
  h1{font-size:1.2rem;margin:0 0 12px}
- .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}
+ .tabs{display:flex;gap:8px;margin-bottom:14px}
+ .tab{background:#1a212c;color:#8fa1b8;border:1px solid #2a3547;border-radius:8px;
+      padding:9px 16px;font-size:14px;cursor:pointer}
+ .tab.on{background:#243447;color:#fff}
+ .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(400px,1fr));gap:14px}
  .card{background:#1a212c;border:1px solid #2a3547;border-radius:10px;padding:12px}
- .cam{position:relative;display:block;width:100%;border-radius:8px;overflow:hidden;background:#000}
- .cam canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+ .cam{position:relative;display:block;border-radius:8px;overflow:hidden;background:#000}
+ .cam img{width:100%;height:auto;display:block}
+ .cam canvas{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
  .btns{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
  button{border:0;border-radius:8px;padding:10px 14px;font-size:14px;cursor:pointer;color:#fff}
  .open{background:#1f7a3d}.close{background:#a33}.st{background:#334}
@@ -86,14 +104,25 @@ HTML = """<!doctype html>
  .tag{padding:1px 7px;border-radius:8px;font-size:11px;background:#243447}
  .auto{background:#1f7a3d}.manual{background:#4a3b12;color:#ffd76a}
  .dry{background:#3d2c14;color:#ffce7a}
- input[type=text]{padding:8px;border-radius:8px;border:0;background:#0d1117;color:#fff}
+ input[type=text],input[type=number],input[type=datetime-local],select{
+   padding:8px;border-radius:8px;border:0;background:#0d1117;color:#fff;font-size:14px}
+ .hidden{display:none}
+ .row-edit{background:#141b25}
+ .ok{color:#7fd79a}.bad{color:#ff8f8f}
+ a{color:#7fb4ff}
 </style></head><body>
 <h1>КПП — шлагбаумы <span id="mode"></span></h1>
+<div class="tabs">
+ <div class="tab on" onclick="showTab(0)">Камеры</div>
+ <div class="tab" onclick="showTab(1)">База</div>
+ <div class="tab" onclick="showTab(2)">Проезды</div>
+</div>
+
+<div id="tab0">
 <div class="grid">
  <div class="card">
    <div class="cam"><img id="cam-entry" src="/cam/entry/stream" alt="въезд">
    <canvas id="ov-entry"></canvas></div>
-   <div class="plate" id="plate-entry">—</div>
    <div class="st-line" id="st-entry"></div>
    <div class="btns">
      <button class="open" onclick="act('entry','open')">Открыть въезд</button>
@@ -103,7 +132,6 @@ HTML = """<!doctype html>
  <div class="card">
    <div class="cam"><img id="cam-exit" src="/cam/exit/stream" alt="выезд">
    <canvas id="ov-exit"></canvas></div>
-   <div class="plate" id="plate-exit">—</div>
    <div class="st-line" id="st-exit"></div>
    <div class="btns">
      <button class="open" onclick="act('exit','open')">Открыть выезд</button>
@@ -121,53 +149,64 @@ HTML = """<!doctype html>
    <input id="p-hours" type="number" value="24" min="1" style="width:70px" title="Срок, часов">
    <label style="margin-left:8px"><input type="checkbox" id="p-taxi"> такси</label>
    <button class="open" onclick="mkpass()">Сделать пропуск</button>
-   <button class="st" onclick="sheetpass()">Печать листа</button>
+   <button class="st" onclick="sheetpass()">Печать</button>
  </div>
  <div id="pass-out" style="margin-top:8px;color:#8fa1b8"></div>
 </div>
-<div class="card" style="margin-top:14px">
- <h3 style="margin:0 0 8px">Последние проезды</h3>
- <table id="visits"><tr><th>Номер</th><th>Въезд</th><th>Выезд</th><th>Время</th><th>Источник</th><th>Статус</th></tr></table>
- <h3 style="margin:14px 0 8px">Мок-распознавание (dev):</h3>
- <div class="btns">
-   <input id="mockplate" type="text" placeholder="А123ВС97">
-   <button class="st" onclick="mockPlate('entry')">кадр въезд</button>
-   <button class="st" onclick="mockPlate('exit')">кадр выезд</button>
- </div>
 </div>
+
+<div id="tab1" class="hidden">
+<div class="card">
+ <div class="btns" style="margin-top:0">
+   <input id="car-search" type="text" placeholder="Поиск по номеру/ФИО" oninput="loadCars()">
+   <button class="open" onclick="showCarForm()">+ Добавить машину</button>
+   <span id="cars-count" style="color:#8fa1b8"></span>
+ </div>
+ <div id="car-form" class="hidden" style="margin-top:10px;background:#141b25;border-radius:8px;padding:10px">
+   <div class="btns" style="margin-top:0">
+     <input id="c-plate" type="text" placeholder="Номер ТС *" style="width:130px">
+     <input id="c-driver" type="text" placeholder="ФИО водителя">
+     <input id="c-org" type="text" placeholder="Организация">
+     <input id="c-pass" type="text" placeholder="№ пропуска" style="width:120px">
+   </div>
+   <div class="btns">
+     <input id="c-notes" type="text" placeholder="Заметки (тел., и т.д.)">
+     <input id="c-until" type="datetime-local">
+     <label><input type="checkbox" id="c-allowed" checked> допуск</label>
+     <button class="open" onclick="saveCar()">Сохранить</button>
+     <button class="st" onclick="hideCarForm()">Отмена</button>
+   </div>
+ </div>
+ <table id="cars" style="margin-top:10px">
+  <tr><th>Номер</th><th>Водитель</th><th>Организация</th><th>Пропуск</th><th>Срок</th><th>Допуск</th><th>Заметки</th><th></th></tr>
+ </table>
+</div>
+</div>
+
+<div id="tab2" class="hidden">
+<div class="card">
+ <h3 style="margin:0 0 8px">Последние проезды (наши данные)</h3>
+ <table id="crossings">
+  <tr><th>Время</th><th>КПП</th><th>Номер</th><th>Conf</th><th>В базе</th><th>Источник</th></tr>
+ </table>
+</div>
+<div class="card" style="margin-top:14px">
+ <h3 style="margin:0 0 8px">Последние пребывания</h3>
+ <table id="visits"><tr><th>Номер</th><th>Въезд</th><th>Выезд</th><th>Время на площадке</th><th>Источник</th><th>Статус</th></tr></table>
+</div>
+</div>
+
 <script>
+function showTab(n){
+  document.querySelectorAll('.tabs .tab').forEach((t,i)=>t.classList.toggle('on', i===n));
+  for(let i=0;i<3;i++) document.getElementById('tab'+i).classList.toggle('hidden', i!==n);
+}
 async function act(cp, kind){
-  const cur = document.getElementById('plate-'+cp).textContent;
-  const plate = prompt('Номер машины (для фиксации):', cur==='—'?'':cur.split(' ')[0])||'';
-  await fetch('/api/'+cp+'/'+kind, {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({plate: plate, reason: kind})});
+  const r = await fetch('/api/'+cp+'/'+kind, {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({plate:'', reason: kind})});
+  const j = await r.json();
+  if(j.error) alert(j.error);
   refresh();
-}
-async function mockPlate(cp){
-  const p = document.getElementById('mockplate').value;
-  if(!p) return;
-  await fetch('/api/mock/plate?cp='+cp, {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({plate: p, confidence: 0.99})});
-  refresh();
-}
-function drawRect(cp){
-  const img = document.getElementById('cam-'+cp);
-  const cv = document.getElementById('ov-'+cp);
-  if(!img.complete || !img.naturalWidth){return;}
-  cv.width = img.naturalWidth; cv.height = img.naturalHeight;
-  const ctx = cv.getContext('2d'); ctx.clearRect(0,0,cv.width,cv.height);
-  const s = JSON.parse(document.getElementById('st-'+cp).dataset.s || '{}');
-  const cap = s.last_captured;
-  if(cap && cap.rect){
-    const x0 = cap.rect[0], y0 = cap.rect[1];
-    const w = cap.rect[2]-x0, h = cap.rect[3]-y0;
-    const m = 8;
-    ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 3;
-    ctx.strokeRect(x0-m, y0-m, w+2*m, h+2*m);
-    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 16px sans-serif';
-    ctx.fillText(cap.plate + ' ' + Math.round((cap.confidence||0)*100) + '%',
-                 x0-m, Math.max(14, y0-m-6));
-  }
 }
 async function mkpass(){
   const p = document.getElementById('p-plate').value;
@@ -181,13 +220,81 @@ async function mkpass(){
   const el = document.getElementById('pass-out');
   if(j.detail){ el.textContent = 'Ошибка: '+j.detail; return; }
   el.innerHTML = 'Пропуск <b style="color:#ffd76a">'+j.pass_no+'</b> для '+j.plate+': <a href="/api/pass/'+j.pass_no+'.png" target="_blank">карточка</a>';
+  loadCars();
 }
-async function sheetpass(){
-  // печать: все активные пропуски листа пока недоступны списком — выводим карточку последней
-  const t = document.getElementById('pass-out').textContent.match(/KPP-\d{4}-\d{4}/);
+function sheetpass(){
+  const t = document.getElementById('pass-out').textContent.match(/KPP-\\d{4}-\\d{4}/);
   if(!t){ alert('Сначала сделайте пропуск'); return; }
   window.open('/api/pass/'+t[0]+'.png','_blank');
 }
+
+let editingPlate = null;
+function showCarForm(plate, vals){
+  editingPlate = plate || null;
+  const f = document.getElementById('car-form');
+  f.classList.remove('hidden');
+  const v = vals || {};
+  document.getElementById('c-plate').value = plate || '';
+  document.getElementById('c-plate').disabled = !!plate;
+  document.getElementById('c-driver').value = v.driver||'';
+  document.getElementById('c-org').value = v.org||'';
+  document.getElementById('c-pass').value = v.pass_no||'';
+  document.getElementById('c-notes').value = v.notes||'';
+  document.getElementById('c-allowed').checked = v.allowed!==false;
+  const u = v.valid_until ? new Date(v.valid_until*1000) : null;
+  document.getElementById('c-until').value = u ? u.toISOString().slice(0,16) : '';
+}
+function hideCarForm(){ document.getElementById('car-form').classList.add('hidden'); editingPlate=null; }
+async function saveCar(){
+  const body = {
+    plate: document.getElementById('c-plate').value.trim(),
+    driver: document.getElementById('c-driver').value.trim(),
+    org: document.getElementById('c-org').value.trim(),
+    pass_no: document.getElementById('c-pass').value.trim(),
+    notes: document.getElementById('c-notes').value.trim(),
+    allowed: document.getElementById('c-allowed').checked
+  };
+  const u = document.getElementById('c-until').value;
+  if(u) body.valid_until = new Date(u).getTime()/1000;
+  if(!body.plate){ alert('Номер обязателен'); return; }
+  const r = await fetch('/api/car', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(body)});
+  const j = await r.json();
+  if(j.detail){ alert(j.detail); return; }
+  hideCarForm(); loadCars();
+}
+async function delCar(plate){
+  if(!confirm('Удалить '+plate+'?')) return;
+  await fetch('/api/car?plate='+encodeURIComponent(plate), {method:'DELETE'});
+  loadCars();
+}
+async function loadCars(){
+  const q = document.getElementById('car-search').value.trim().toUpperCase();
+  const r = await fetch('/api/cars'); const arr = await r.json();
+  const tb = document.getElementById('cars');
+  while (tb.rows.length > 1) tb.deleteRow(-1);
+  let n = 0;
+  for (const c of arr){
+    const hay = (c.plate+' '+(c.driver||'')+' '+(c.org||'')).toUpperCase();
+    if(q && !hay.includes(q)) continue;
+    n++;
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td>'+c.plate+'</td><td>'+esc(c.driver||'')+'</td><td>'+esc(c.org||'')+
+      '</td><td>'+esc(c.pass_no||'')+'</td><td>'+(c.valid_until?new Date(c.valid_until*1000).toLocaleDateString('ru'):'—')+
+      '</td><td class="'+(c.allowed?'ok':'bad')+'">'+(c.allowed?'да':'нет')+'</td><td>'+esc(c.notes||'')+
+      '</td><td><button class="st" onclick=\\"editCar(\''+c.plate+'\')\\">изм</button> '+
+      '<button class="close" onclick=\\"delCar(\''+c.plate+'\')\\">удал</button></td>';
+    tb.appendChild(tr);
+  }
+  document.getElementById('cars-count').textContent = 'машин: '+n;
+  window._cars = arr;
+}
+function esc(s){ return (s||'').replace(/[&<>"]/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m])); }
+function editCar(plate){
+  const c = (window._cars||[]).find(x=>x.plate===plate);
+  if(c) showCarForm(plate, c);
+}
+
 async function refresh(){
   try {
     const r = await fetch('/api/state'); const j = await r.json();
@@ -198,26 +305,36 @@ async function refresh(){
       const s = j.checkpoints[cp] || {};
       const el = document.getElementById('st-'+cp);
       el.dataset.s = JSON.stringify(s);
-      const cap = s.last_captured;
-      document.getElementById('plate-'+cp).textContent =
-        cap ? cap.plate + ' (' + cap.country + ')' : (s.pending_plate || '—');
       el.textContent = 'состояние: ' + (s.state||'?') +
-        (s.open_for_s ? ' · открыт ' + Math.round(s.open_for_s) + 'с' : '') +
-        (s.pending_plate ? '\\nожидает: ' + s.pending_plate : '');
-      drawRect(cp);
+        (s.open_for_s ? ' · открыт ' + Math.round(s.open_for_s) + 'с' : '');
+    }
+  } catch(e){ console.error(e); }
+}
+async function loadTraffic(){
+  try{
+    const cr = await fetch('/api/crossings'); const cj = await cr.json();
+    const tb = document.getElementById('crossings');
+    while (tb.rows.length > 1) tb.deleteRow(-1);
+    for (const c of cj.slice(0, 100)){
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td>'+new Date(c.ts*1000).toLocaleString('ru')+'</td><td>'+c.cp+
+        '</td><td>'+(c.plate||'—')+'</td><td>'+(c.conf?Math.round(c.conf*100)+'%':'—')+
+        '</td><td class="'+(c.in_db?'ok':'bad')+'">'+(c.in_db?'да':'нет')+'</td><td>'+c.source+'</td>';
+      tb.appendChild(tr);
     }
     const vr = await fetch('/api/visits'); const vj = await vr.json();
-    const tb = document.getElementById('visits');
-    while (tb.rows.length > 1) tb.deleteRow(-1);
+    const tv = document.getElementById('visits');
+    while (tv.rows.length > 1) tv.deleteRow(-1);
     for (const v of vj){
       const tr = document.createElement('tr');
       tr.innerHTML = '<td>'+v.plate+'</td><td>'+v.entry_ts+'</td><td>'+(v.exit_ts||'—')+
         '</td><td>'+v.duration+'</td><td>'+v.source+'</td><td><span class="tag">'+v.status+'</span></td>';
-      tb.appendChild(tr);
+      tv.appendChild(tr);
     }
-  } catch(e){ console.error(e); }
+  }catch(e){ console.error(e); }
 }
 setInterval(refresh, 2000); refresh();
+loadCars(); loadTraffic(); setInterval(loadTraffic, 15000);
 </script></body></html>"""
 
 
@@ -272,6 +389,8 @@ def make_app(app: AppState) -> FastAPI:
 
     @api.post("/api/{cp}/{kind}", dependencies=[Depends(_check_auth)])
     async def manual(cp: str, kind: str, req: OpenReq):
+        if cp not in app.engine.cfgs:
+            raise HTTPException(404, "unknown checkpoint")
         if kind == "open":
             res = app.engine.manual_open(cp, actor="ui", plate=req.plate or None,
                                          reason=req.reason)
@@ -280,6 +399,49 @@ def make_app(app: AppState) -> FastAPI:
         else:
             raise HTTPException(404, "kind must be open|close")
         return {"ok": res != "noop", "result": res}
+
+    # ---- база машин ----
+    def _car_dict(c) -> dict:
+        return {
+            "plate": c.plate, "driver": c.driver, "org": c.car_model,
+            "pass_no": c.passport_no, "region": c.region,
+            "allowed": c.allowed, "notes": c.notes,
+            "valid_until": c.valid_until,
+        }
+
+    @api.get("/api/cars", dependencies=[Depends(_check_auth)])
+    def cars():
+        return [_car_dict(c) for c in app.repo.all_cars()]
+
+    @api.post("/api/car", dependencies=[Depends(_check_auth)])
+    async def save_car(req: CarReq):
+        plate = normalize_plate(req.plate)
+        if not plate:
+            raise HTTPException(400, "номер ТС обязателен")
+        car = app.repo.upsert_car(
+            plate, driver=req.driver, car_model=req.org,
+            passport_no=req.pass_no, region=req.region,
+            allowed=req.allowed, notes=req.notes, valid_until=req.valid_until)
+        app.repo.add_event("car_saved", actor="ui", plate=plate,
+                           detail="изменена в UI")
+        return _car_dict(car)
+
+    @api.delete("/api/car", dependencies=[Depends(_check_auth)])
+    def del_car(plate: str):
+        p = normalize_plate(plate)
+        if not app.repo.delete_car(p):
+            raise HTTPException(404, "машина не найдена")
+        app.repo.add_event("car_deleted", actor="ui", plate=p, detail="удалена в UI")
+        return {"ok": True}
+
+    # ---- проезды (наши данные) ----
+    @api.get("/api/crossings", dependencies=[Depends(_check_auth)])
+    def crossings():
+        now = time.time()
+        rows = app.repo.query_crossings(now - 7 * 86400, now, limit=300)
+        return [{"ts": c.ts, "cp": c.cp, "plate": c.plate, "conf": c.conf,
+                 "in_db": c.in_db, "driver": c.driver, "source": c.source}
+                for c in reversed(rows)]
 
     @api.post("/api/pass", dependencies=[Depends(_check_auth)])
     async def create_pass(req: PassReq):
@@ -298,11 +460,8 @@ def make_app(app: AppState) -> FastAPI:
 
     @api.get("/api/pass/{pass_no}.png", dependencies=[Depends(_check_auth)])
     def pass_png(pass_no: str):
-        # карточка на лету (данные из KPP_CARS по PASS_NO)
-        import io
-        import base64
-        from .passes import PassInput, render_card
         import time as _t
+        from .passes import PassInput, render_card
         car = None
         for c in app.repo.all_cars():
             if c.passport_no == pass_no:
@@ -310,8 +469,8 @@ def make_app(app: AppState) -> FastAPI:
                 break
         if car is None:
             raise HTTPException(404, "неизвестный пропуск")
-        inp = PassInput(org="Гость", driver=car.driver, plate=car.plate,
-                        valid_until=car.valid_until,
+        inp = PassInput(org=car.car_model or "Гость", driver=car.driver,
+                        plate=car.plate, valid_until=car.valid_until,
                         taxi="Такси" in (car.notes or ""))
         png = render_card(pass_no, inp, _t.time())
         return Response(content=png, media_type="image/png")

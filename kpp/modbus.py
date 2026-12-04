@@ -111,5 +111,9 @@ class ModbusDevice:
         return bits[0] if bits else None
 
     def write_coil(self, addr: int, on: bool) -> bool:
-        raw = self._request(build_fc5_frame(self._tid, self.unit, addr, on))
+        """FC5 write single coil. PDU без MBAP (шапку собирает _request).
+        Ответ .58 (проверено 2026-12-04): эхо запроса 12 байт = OK."""
+        val = b"\xff\x00" if on else b"\x00\x00"
+        pdu = b"\x05" + struct.pack(">H", addr) + val
+        raw = self._request(pdu)
         return check_fc5_response(raw)
