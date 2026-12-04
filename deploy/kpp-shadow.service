@@ -1,0 +1,13 @@
+[Unit]
+Description=KPP shadow monitor (DI x cameras x LPR, read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/home/ivan/.openclaw/workspace/kpp
+ExecStart=/home/ivan/.miniforge/bin/python3.14 /home/ivan/.openclaw/workspace/kpp/scripts/shadow_run.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

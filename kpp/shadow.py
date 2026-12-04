@@ -1,25 +1,22 @@
 # -*- coding: utf-8 -*-
-"""Shadow-монитор КПП: DI .58 × камеры × LPR «Автосшал» (read-only).
+"""Shadow-монитор КПП: DI .58 × СВОИ камеры × СВОЙ LPR (read-only).
 
-Цель (задача Ивана 2026-12-03): поставить на мониторинг на сутки, получить
-видео с обеих камер, и при фиксации проезда машины по камере (новое событие
-LPR в LegacyDB.LPREVENTS) анализировать перекрытие фото-датчиков на DI —
-так выводим логику работы фото-реле (какой DI = въезд перед/после, выезд
-перед/после), пока нет возможности проверить датчики на месте.
-
-Режим: ТОЛЬКО чтение. Никаких записей в Modbus (только FC2 read DI), никаких
-влияний на работу шлагбаумов. Записи — только в собственные файлы:
-  shadow/di_log.csv     — состояние всех 8 DI каждый poll
-  shadow/events.jsonl   — кантеты DI + события LPR (с DI-снапшотом в момент)
-  shadow/snaps/*.jpg    — кадры камер на кантеты и LPR-события
-Корреляция: новое LPREVENTS-событие (машина прошла камеру) фиксируется с
-текущим DI в тот же момент; сопоставив время LPR с кантетами DI до/после —
-виден перекрытый датчик.
+Автономная система (решение Ивана 2026-12-04): LPR «Автосшал» НЕ
+используется. Всё своё:
+  * DI 0–7 с .58 -> shadow/di_log.csv (каждый poll)
+  * движение в кадре (frame-diff) -> снап + СВОЙ LPR (scripts/lpr_snap.py,
+    easyocr ru, подпроцесс) -> событие проезда в СВОЮ таблицу
+    KPP_CROSSINGS (ts, cp, plate, conf, di-снапшот, frame)
+  * каждый кант DI -> снап обеих камер + событие di_edge (для вывода логики
+    фото-датчиков после монтажа датчиков)
+Режим: ТОЛЬКО чтение Modbus (FC2 read DI). Никаких записей в Modbus,
+никакого влияния на шлагбаумы.
 """
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 import time
 from typing import Optional
@@ -28,53 +25,45 @@ from .modbus import ModbusDevice
 
 CSV_COLS = ["ts", "iso", "di0", "di1", "di2", "di3", "di4", "di5", "di6", "di7"]
 
+LPR_PY = "/home/ivan/.miniforge/envs/ocr/bin/python"
+
 
 class ShadowMonitor:
-    def __init__(self, fb_cfg: dict, mb_host: str, mb_port: int, mb_unit: int,
+    def __init__(self, mb_host: str, mb_port: int, mb_unit: int,
                  cams: dict, log_dir: str,
-                 poll_s: float = 1.0, lpr_poll_s: float = 15.0,
-                 max_snaps_day: int = 300,
+                 repo=None,
+                 poll_s: float = 1.0,
+                 motion_check_s: float = 5.0,
+                 motion_thresh: float = 0.012,
+                 lpr_dedup_s: float = 300.0,
+                 max_snaps_day: int = 800,
+                 lpr_scale: float = 1.5,
                  clock=time.time, log=print):
-        self.fb_cfg = fb_cfg
         self.cams = cams
         self.log_dir = log_dir
+        self.repo = repo
         self.poll_s = poll_s
-        self.lpr_poll_s = lpr_poll_s
+        self.motion_check_s = motion_check_s
+        self.motion_thresh = motion_thresh
+        self.lpr_dedup_s = lpr_dedup_s
         self.max_snaps_day = max_snaps_day
+        self.lpr_scale = lpr_scale
         self.clock = clock
         self.log = log
         self.dev = ModbusDevice(mb_host, mb_port, unit=mb_unit)
         self._last: Optional[list[int]] = None
-        self._last_lpr_id = 0
+        self._prev_gray: dict = {}
+        self._last_motion_ts: dict = {}
+        self._last_lpr_done: dict = {}
         self._stop = threading.Event()
         self._snaps_today = 0
         self._day = time.strftime("%Y%m%d", time.localtime())
-        self._init_files()
-        self._init_lpr_id()
-
-    # ------------------------------------------------------------------ setup
-    def _init_files(self):
-        os.makedirs(os.path.join(self.log_dir, "snaps"), exist_ok=True)
-        p = os.path.join(self.log_dir, "di_log.csv")
+        self._lpr_lock = threading.Lock()
+        os.makedirs(os.path.join(log_dir, "snaps"), exist_ok=True)
+        p = os.path.join(log_dir, "di_log.csv")
         if not os.path.exists(p):
             with open(p, "w") as f:
                 f.write(",".join(CSV_COLS) + "\n")
-
-    def _init_lpr_id(self):
-        try:
-            import firebirdsql
-            params = {k: self.fb_cfg[k] for k in ("host", "port", "database",
-                                                  "user", "password", "page_size")}
-            conn = firebirdsql.connect(**params, timeout=20)
-            try:
-                cur = conn.cursor()
-                cur.execute("select coalesce(max(ID),0) from LPREVENTS")
-                self._last_lpr_id = cur.fetchone()[0]
-            finally:
-                _safe_close(conn)
-            self.log(f"shadow: LPR baseline id={self._last_lpr_id}")
-        except Exception as e:
-            self.log(f"shadow: LPR baseline fail: {e!r}")
 
     # ------------------------------------------------------------------ DI
     def _poll_di(self) -> Optional[list[int]]:
@@ -117,54 +106,99 @@ class ShadowMonitor:
         with open(os.path.join(self.log_dir, "events.jsonl"), "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    # ------------------------------------------------------------------ LPR
-    def _poll_lpr(self, di_now) -> int:
-        new = 0
+    # ------------------------------------------------------------------ motion
+    def _motion(self, name: str) -> bool:
+        src = self.cams[name]
+        _, data = src.latest()
+        if not data:
+            return False
         try:
-            import firebirdsql
-            params = {k: self.fb_cfg[k] for k in ("host", "port", "database",
-                                                  "user", "password", "page_size")}
-            conn = firebirdsql.connect(**params, timeout=20)
-            try:
-                cur = conn.cursor()
-                cur.execute(
-                    "select first 20 ID, TIMESTAMP_, VIDEOCHANNEL, NUMBER, "
-                    "REFCARID, DIRECTION, CONFIDENCE from LPREVENTS "
-                    "where ID > ? order by ID", [self._last_lpr_id])
-                rows = cur.fetchall()
-                for (eid, ts, vc, num, ref, direction, conf) in rows:
-                    self._last_lpr_id = max(self._last_lpr_id, eid)
-                    snaps = self._snap(f"LPR-vc{vc}")
-                    self._event(
-                        "lpr", id=eid, ts_ms=ts, vc=vc,
-                        plate=(num or "").strip().upper(),
-                        in_db=bool(ref), direction=direction,
-                        confidence=conf, di=list(di_now) if di_now else None,
-                        snaps=snaps)
-                    new += 1
-            finally:
-                _safe_close(conn)
+            import cv2
+            import numpy as np
+            import io
+            img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return False
+            small = cv2.resize(img, (64, 36))
+            prev = self._prev_gray.get(name)
+            self._prev_gray[name] = small
+            if prev is None:
+                return False
+            diff = float(np.mean(cv2.absdiff(small, prev) > 12))
+            return diff > self.motion_thresh
         except Exception as e:
-            self.log(f"shadow: LPR poll fail: {e!r}")
-        return new
+            self.log(f"shadow: motion fail {name}: {e!r}")
+            return False
+
+    # ------------------------------------------------------------------ LPR
+    def _lpr(self, frame_path: str):
+        with self._lpr_lock:
+            try:
+                out = subprocess.run(
+                    [LPR_PY,
+                     os.path.join(os.path.dirname(os.path.dirname(
+                         os.path.abspath(__file__))),
+                         "scripts", "lpr_snap.py"),
+                     frame_path, "--scale", str(self.lpr_scale)],
+                    capture_output=True, text=True, timeout=120)
+                return json.loads(out.stdout.strip().splitlines()[-1])
+            except Exception as e:
+                self.log(f"shadow: LPR fail: {e!r}")
+                return {}
+
+    def _check_crossings(self, di_now: Optional[list[int]]):
+        now = self.clock()
+        for name in list(self.cams):
+            if now - self._last_motion_ts.get(name, 0) < self.motion_check_s:
+                continue
+            if not self._motion(name):
+                self._last_motion_ts[name] = now
+                continue
+            # движение: снап этой камеры + LPR
+            self._last_motion_ts[name] = now
+            snaps = self._snap(f"mov-{name}")
+            path = snaps.get(name)
+            if not path:
+                continue
+            res = self._lpr(path)
+            plate, conf = res.get("plate"), res.get("conf", 0.0)
+            key = (name, plate)
+            last = self._last_lpr_done.get(key, 0)
+            rec = {"ts": now, "cp": name, "plate": plate, "conf": conf,
+                   "di": list(di_now) if di_now else None,
+                   "source": "camera-motion", "frame": path}
+            self._event("motion_lpr", **rec)
+            if plate and now - last > self.lpr_dedup_s:
+                self._last_lpr_done[key] = now
+                try:
+                    car = self.repo.find_car(plate) if self.repo else None
+                    rec["in_db"] = car is not None
+                    rec["driver"] = (car.driver if car else "")
+                    if self.repo:
+                        self.repo.add_crossing(rec)
+                except Exception as e:
+                    self.log(f"shadow: crossing save fail: {e!r}")
+            self.log(f"shadow: motion {name} plate={plate} conf={conf}")
 
     # ------------------------------------------------------------------ run
     def run(self):
-        self.log("shadow: start (read-only)")
-        lpr_t0 = 0.0
+        self.log("shadow: start (read-only, own LPR)")
         while not self._stop.is_set():
             ts = self.clock()
             bits = self._poll_di()
+            di_cur = None
             if bits is not None:
-                cur = [bits[i] if i < len(bits) else 0 for i in range(8)]
-                self._append_di(ts, cur)
-                if self._last is not None and cur != self._last:
-                    self._snap("edge")
-                    self._event("di_edge", prev=self._last, cur=cur)
-                self._last = cur
-            if ts - lpr_t0 >= self.lpr_poll_s:
-                self._poll_lpr(bits)
-                lpr_t0 = ts
+                di_cur = [bits[i] if i < len(bits) else 0 for i in range(8)]
+                self._append_di(ts, di_cur)
+                if self._last is not None and di_cur != self._last:
+                    snaps = self._snap("edge")
+                    self._event("di_edge", prev=self._last, cur=di_cur,
+                                snaps=snaps)
+                self._last = di_cur
+            try:
+                self._check_crossings(di_cur)
+            except Exception as e:
+                self.log(f"shadow: crossings fail: {e!r}")
             self._stop.wait(self.poll_s)
         self.log("shadow: stop")
 
@@ -172,12 +206,4 @@ class ShadowMonitor:
         self._stop.set()
 
     def state(self) -> dict:
-        return {"last_bits": self._last, "snaps_today": self._snaps_today,
-                "last_lpr_id": self._last_lpr_id}
-
-
-def _safe_close(conn):
-    try:
-        conn.close()
-    except Exception:
-        pass
+        return {"last_bits": self._last, "snaps_today": self._snaps_today}

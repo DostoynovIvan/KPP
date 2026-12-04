@@ -1,16 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Конструктор отчётов КПП на живом LPR (LegacyDB.LPREVENTS) + наших KPP_*.
+"""Конструктор отчётов КПП на СОБСТВЕННЫХ данных (KPP_CROSSINGS + KPP_CARS).
 
-Данные:
-  LPREVENTS — события LPR системы «Автосшал» (живая, 381k+ строк):
-    TIMESTAMP_ (epoch ms), VIDEOCHANNEL (0=.60, 1=.64), NUMBER,
-    REFCARID (>0 = номер в базе CARS), DIRECTION (ориентация съёма:
-    2/1/8/4 — «сверху вниз»/«снизу вверх», НЕ въезд/выезд — финальная
-    логика будет выведена shadow-мониторингом), CONFIDENCE.
-  CARS — база машин (OWNER/ORG, ACCESS).
-  KPP_VISITS / KPP_EVENTS — наши ручные события и аудит.
+Решение Ивана 2026-12-04: статистика проездов и аналитика — своя, без
+использования LPR «Автосшал» (LegacyDB.LPREVENTS). Источники:
+  KPP_CROSSINGS — собственные события проезда (shadow-монитор: свои камеры,
+    свой LPR, DI-снапшоты)
+  KPP_CARS      — наша база машин (импорт с CARS .55 + пропуски)
 
-Форматы: docx, pdf, xlsx, csv. Фильтры: период, камера, номер(а),
+Форматы: docx, pdf, xlsx, csv. Фильтры: период, камера (CP), номер(а),
 в-базе/не-в-базе.
 """
 from __future__ import annotations
@@ -21,83 +18,44 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
-VC_NAMES = {0: "Въезд (.60)", 1: "Выезд (.64)"}
+CP_NAMES = {"entry": "Въезд (.60)", "exit": "Выезд (.64)", "": ""}
 
 
-def _fmt_ts(ts_ms: Optional[float]) -> str:
-    if not ts_ms:
+def _fmt_ts(ts: Optional[float]) -> str:
+    if not ts:
         return "—"
-    return time.strftime("%d.%m %H:%M", time.localtime(ts_ms / 1000.0))
+    return time.strftime("%d.%m %H:%M", time.localtime(ts))
 
 
 @dataclass
 class ReportFilter:
     t0: float
     t1: float
-    vc: Optional[int] = None        # None = обе камеры
+    cp: Optional[str] = None        # None|entry|exit
     plates: list = field(default_factory=list)  # нормализованные
     in_db: Optional[str] = None     # None|'known'|'unknown'
     limit: int = 5000
     title: str = "Отчёт КПП"
 
 
-def _conn(repo_cfg: dict):
-    import firebirdsql
-    params = {k: repo_cfg[k] for k in ("host", "port", "database",
-                                       "user", "password", "page_size")}
-    return firebirdsql.connect(**params, timeout=30)
-
-
-def query_events(repo_cfg: dict, f: ReportFilter) -> list[dict]:
-    conn = _conn(repo_cfg)
-    try:
-        cur = conn.cursor()
-        limit = int(f.limit)
-        sql = (f"select first {limit} e.ID, e.TIMESTAMP_, e.VIDEOCHANNEL, "
-               "e.NUMBER, e.REFCARID, e.DIRECTION, e.CONFIDENCE, "
-               "c.OWNER, c.ACCESS from LPREVENTS e "
-               "left join CARS c on c.ID = e.REFCARID "
-               "where e.TIMESTAMP_ >= ? and e.TIMESTAMP_ < ?")
-        params: list = [int(f.t0 * 1000), int(f.t1 * 1000)]
-        if f.vc is not None:
-            sql += " and e.VIDEOCHANNEL = ?"
-            params.append(int(f.vc))
-        if f.plates:
-            marks = ",".join("?" * len(f.plates))
-            sql += f" and e.NUMBER in ({marks})"
-            params += f.plates
-        if f.in_db == "known":
-            sql += " and e.REFCARID > 0"
-        elif f.in_db == "unknown":
-            sql += " and (e.REFCARID is null or e.REFCARID = 0)"
-        cur.execute(sql, params)
-        out = []
-        for (eid, ts, vc, num, ref, direction, conf, owner, access) \
-                in cur.fetchall():
-            out.append({
-                "id": eid, "ts_ms": ts, "vc": vc,
-                "plate": (num or "").strip().upper(),
-                "in_db": bool(ref), "driver": owner or "",
-                "direction": direction, "confidence": conf or 0.0,
-                "ts": (ts or 0) / 1000.0,
-            })
-        return out
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+def query_events(repo, f: ReportFilter) -> list[dict]:
+    rows = repo.query_crossings(f.t0, f.t1, cp=f.cp, plates=f.plates or None,
+                                in_db=f.in_db, limit=f.limit)
+    return [{"ts": c.ts, "ts_ms": int(c.ts * 1000), "cp": c.cp,
+             "plate": c.plate, "in_db": c.in_db, "driver": c.driver,
+             "confidence": c.conf, "source": c.source, "di": c.di}
+            for c in rows]
 
 
 def summarize(events: list[dict]) -> dict:
     total = len(events)
     known = sum(1 for e in events if e["in_db"])
-    by_vc = {}
+    by_cp = {}
     for e in events:
-        by_vc.setdefault(e["vc"], {"total": 0, "known": 0})
-        by_vc[e["vc"]]["total"] += 1
+        by_cp.setdefault(e["cp"], {"total": 0, "known": 0})
+        by_cp[e["cp"]]["total"] += 1
         if e["in_db"]:
-            by_vc[e["vc"]]["known"] += 1
+            by_cp[e["cp"]]["known"] += 1
     cars: dict[str, dict] = {}
     for e in events:
         s = cars.setdefault(e["plate"], {"plate": e["plate"], "n": 0,
@@ -119,7 +77,7 @@ def summarize(events: list[dict]) -> dict:
         "total": total, "known": known,
         "unknown": total - known,
         "known_pct": (100.0 * known / total) if total else 0.0,
-        "by_vc": by_vc, "cars": cars, "by_day": by_day,
+        "by_cp": by_cp, "cars": cars, "by_day": by_day,
     }
 
 
@@ -146,7 +104,7 @@ def write_docx(rd_sum: dict, f: ReportFilter, out: str,
 
 
 def rd_sum_title(rd_sum: dict, f: ReportFilter) -> str:
-    vc = "обе камеры" if f.vc is None else VC_NAMES.get(f.vc, str(f.vc))
+    vc = "обе камеры" if f.cp is None else CP_NAMES.get(f.cp, str(f.cp))
     return (f"{f.title}\n{time.strftime('%d.%m.%Y %H:%M', time.localtime(f.t0))} — "
             f"{time.strftime('%d.%m.%Y %H:%M', time.localtime(f.t1))} · {vc}")
 
@@ -155,8 +113,8 @@ def _docx_summary(doc, rd_sum: dict, f: ReportFilter):
     doc.add_heading("Сводка", level=1)
     p = doc.add_paragraph()
     p.add_run(f"Событий LPR: {rd_sum['total']}\n").bold = True
-    for vc, s in sorted(rd_sum["by_vc"].items()):
-        p.add_run(f"  {VC_NAMES.get(vc, vc)}: {s['total']} "
+    for vc, s in sorted(rd_sum["by_cp"].items()):
+        p.add_run(f"  {CP_NAMES.get(vc, vc)}: {s['total']} "
                   f"(в базе {s['known']})\n")
     p.add_run(f"Номер в базе: {rd_sum['known']} ({rd_sum['known_pct']:.1f}%)")
     p.add_run(f" · не в базе: {rd_sum['unknown']}")
@@ -219,8 +177,8 @@ def write_pdf(rd_sum: dict, f: ReportFilter, out: str, top_n: int = 30):
         f"Событий LPR: {rd_sum['total']} · в базе: {rd_sum['known']} "
         f"({rd_sum['known_pct']:.1f}%) · не в базе: {rd_sum['unknown']} · "
         f"машин: {len(rd_sum['cars'])}<br/>"
-        + "<br/>".join(f"{VC_NAMES.get(v, v)}: {s['total']} (в базе {s['known']})"
-                       for v, s in sorted(rd_sum["by_vc"].items())), body))
+        + "<br/>".join(f"{CP_NAMES.get(v, v)}: {s['total']} (в базе {s['known']})"
+                       for v, s in sorted(rd_sum["by_cp"].items())), body))
     els.append(Spacer(1, 2 * mm))
     els.append(Paragraph("По дням", bold))
     els.append(tbl([["Дата", "Событий", "В базе", "Не в базе"]]
@@ -270,25 +228,25 @@ def write_xlsx(rd_sum: dict, f: ReportFilter, out: str):
 def write_csv(events: list[dict], f: ReportFilter, out: str):
     with open(out, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["id", "time", "camera", "plate", "in_db", "direction",
+        w.writerow(["id", "time", "camera (cp)", "plate", "in_db", "direction",
                     "confidence", "driver"])
         for e in sorted(events, key=lambda x: x["ts_ms"]):
             w.writerow([e["id"], _fmt_ts(e["ts_ms"]),
-                        VC_NAMES.get(e["vc"], e["vc"]), e["plate"],
+                        CP_NAMES.get(e["cp"], e["cp"]), e["plate"],
                         1 if e["in_db"] else 0, e["direction"],
                         f"{e['confidence']:.3f}", e["driver"]])
     return out
 
 
-def build(repo_cfg: dict, f: ReportFilter, out_dir: str,
+def build(repo, f: ReportFilter, out_dir: str,
           fmts: Optional[list] = None) -> dict:
     """Собирает и пишет отчёт. fmts: подмножество docx|pdf|xlsx|csv."""
     fmts = fmts or ["docx", "pdf", "xlsx"]
     os.makedirs(out_dir, exist_ok=True)
-    events = query_events(repo_cfg, f)
+    events = query_events(repo, f)
     s = summarize(events)
     stamp = time.strftime("%Y-%m-%d_%H%M", time.localtime(f.t1))
-    vc = "all" if f.vc is None else f"vc{f.vc}"
+    vc = "all" if f.cp is None else f"cp{f.cp}"
     base = f"kpp_{vc}_{stamp}"
     out = {}
     if "docx" in fmts:

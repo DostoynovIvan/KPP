@@ -144,7 +144,8 @@ def make_pass(repo, inp: PassInput, now: float, actor: str = "ui") -> dict:
     notes = f"{kind}; тел. {inp.phone}".strip("; ")
     car = repo.upsert_car(
         plate, driver=inp.driver or inp.org, car_model=inp.org if inp.org != "Гость" else "",
-        passport_no=pass_no, region="RU", allowed=True, notes=notes)
+        passport_no=pass_no, region="RU", allowed=True, notes=notes,
+        valid_until=inp.valid_until)
     png = render_card(pass_no, inp, now)
     repo.add_event("pass_created", actor=actor, plate=plate,
                    detail=f"{pass_no} {kind} до {int(inp.valid_until)}")

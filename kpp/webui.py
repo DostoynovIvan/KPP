@@ -10,7 +10,7 @@ import time
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from .cameras import FrameSource
@@ -54,6 +54,15 @@ class OpenReq(BaseModel):
 class MockPlateReq(BaseModel):
     plate: str
     confidence: float = 0.99
+
+
+class PassReq(BaseModel):
+    plate: str
+    driver: str = ""
+    org: str = "Гость"
+    phone: str = ""
+    hours: float = 24.0
+    taxi: bool = False
 
 
 HTML = """<!doctype html>
@@ -103,6 +112,20 @@ HTML = """<!doctype html>
  </div>
 </div>
 <div class="card" style="margin-top:14px">
+ <h3 style="margin:0 0 8px">Пропуск для гостя/такси</h3>
+ <div class="btns" style="margin-top:0">
+   <input id="p-plate" type="text" placeholder="Номер ТС">
+   <input id="p-driver" type="text" placeholder="ФИО">
+   <input id="p-org" type="text" placeholder="Организация/Такси" value="Гость">
+   <input id="p-phone" type="text" placeholder="Телефон">
+   <input id="p-hours" type="number" value="24" min="1" style="width:70px" title="Срок, часов">
+   <label style="margin-left:8px"><input type="checkbox" id="p-taxi"> такси</label>
+   <button class="open" onclick="mkpass()">Сделать пропуск</button>
+   <button class="st" onclick="sheetpass()">Печать листа</button>
+ </div>
+ <div id="pass-out" style="margin-top:8px;color:#8fa1b8"></div>
+</div>
+<div class="card" style="margin-top:14px">
  <h3 style="margin:0 0 8px">Последние проезды</h3>
  <table id="visits"><tr><th>Номер</th><th>Въезд</th><th>Выезд</th><th>Время</th><th>Источник</th><th>Статус</th></tr></table>
  <h3 style="margin:14px 0 8px">Мок-распознавание (dev):</h3>
@@ -145,6 +168,25 @@ function drawRect(cp){
     ctx.fillText(cap.plate + ' ' + Math.round((cap.confidence||0)*100) + '%',
                  x0-m, Math.max(14, y0-m-6));
   }
+}
+async function mkpass(){
+  const p = document.getElementById('p-plate').value;
+  if(!p){ alert('Номер ТС обязателен'); return; }
+  const r = await fetch('/api/pass', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({plate:p, driver:document.getElementById('p-driver').value,
+      org:document.getElementById('p-org').value, phone:document.getElementById('p-phone').value,
+      hours:parseFloat(document.getElementById('p-hours').value)||24,
+      taxi:document.getElementById('p-taxi').checked})});
+  const j = await r.json();
+  const el = document.getElementById('pass-out');
+  if(j.detail){ el.textContent = 'Ошибка: '+j.detail; return; }
+  el.innerHTML = 'Пропуск <b style="color:#ffd76a">'+j.pass_no+'</b> для '+j.plate+': <a href="/api/pass/'+j.pass_no+'.png" target="_blank">карточка</a>';
+}
+async function sheetpass(){
+  // печать: все активные пропуски листа пока недоступны списком — выводим карточку последней
+  const t = document.getElementById('pass-out').textContent.match(/KPP-\d{4}-\d{4}/);
+  if(!t){ alert('Сначала сделайте пропуск'); return; }
+  window.open('/api/pass/'+t[0]+'.png','_blank');
 }
 async function refresh(){
   try {
@@ -238,6 +280,41 @@ def make_app(app: AppState) -> FastAPI:
         else:
             raise HTTPException(404, "kind must be open|close")
         return {"ok": res != "noop", "result": res}
+
+    @api.post("/api/pass", dependencies=[Depends(_check_auth)])
+    async def create_pass(req: PassReq):
+        import time as _t
+        from .passes import PassInput, make_pass
+        try:
+            out = make_pass(app.repo, PassInput(
+                org=req.org, driver=req.driver, plate=req.plate,
+                phone=req.phone, taxi=req.taxi,
+                valid_until=_t.time() + req.hours * 3600),
+                now=_t.time(), actor="ui")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"pass_no": out["pass_no"], "plate": out["plate"],
+                "valid_until": out["valid_until"]}
+
+    @api.get("/api/pass/{pass_no}.png", dependencies=[Depends(_check_auth)])
+    def pass_png(pass_no: str):
+        # карточка на лету (данные из KPP_CARS по PASS_NO)
+        import io
+        import base64
+        from .passes import PassInput, render_card
+        import time as _t
+        car = None
+        for c in app.repo.all_cars():
+            if c.passport_no == pass_no:
+                car = c
+                break
+        if car is None:
+            raise HTTPException(404, "неизвестный пропуск")
+        inp = PassInput(org="Гость", driver=car.driver, plate=car.plate,
+                        valid_until=car.valid_until,
+                        taxi="Такси" in (car.notes or ""))
+        png = render_card(pass_no, inp, _t.time())
+        return Response(content=png, media_type="image/png")
 
     @api.get("/api/state", dependencies=[Depends(_check_auth)])
     def state():

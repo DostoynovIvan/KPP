@@ -22,7 +22,7 @@ def load_cfg(path: str) -> dict:
 
 
 def build(config: dict):
-    from .cameras import MockSource, RTSPSource
+    from .cameras import HTTPSource, MockSource, RTSPSource
     from .db import FirebirdRepo, InMemoryRepo
     from .events import CPCfg, EventEngine
     from .plate import MockRecognizer
@@ -91,6 +91,8 @@ def build(config: dict):
     for name, url in config.get("cameras", {}).items():
         if use_mock or not url:
             cams[name] = MockSource(name.upper())
+        elif url.startswith("http"):
+            cams[name] = HTTPSource(url)
         else:
             cams[name] = RTSPSource(url)
 

@@ -100,6 +100,52 @@ class RTSPSource(FrameSource):
             return self._err is None and self._ts > 0
 
 
+class HTTPSource(FrameSource):
+    """Свежайший JPEG по HTTP-эндпоинту (например, /cam/entrance на
+    shlagbaum-мониторе :8777, который держит живые RTSP-сессии).
+    Нужен, пока Hikvision отдаёт 401 новым RTSP-клиентам (креды пересели
+    в Автосшал)."""
+
+    def __init__(self, url: str, interval: float = 1.0):
+        self.name = url
+        self.url = url
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._ts = 0.0
+        self._data: Optional[bytes] = None
+        self._err: Optional[str] = None
+        self._stop = threading.Event()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        import urllib.request
+        while not self._stop.is_set():
+            try:
+                with urllib.request.urlopen(self.url, timeout=6) as r:
+                    data = r.read()
+                if data[:2] == b"\xff\xd8":
+                    with self._lock:
+                        self._ts, self._data, self._err = time.time(), data, None
+                else:
+                    with self._lock:
+                        self._err = "not-jpeg"
+            except Exception as e:
+                with self._lock:
+                    self._err = repr(e)
+            self._stop.wait(self.interval)
+
+    def latest(self) -> Tuple[float, Optional[bytes]]:
+        with self._lock:
+            return self._ts, self._data
+
+    def ok(self) -> bool:
+        with self._lock:
+            return self._err is None and self._ts > 0
+
+    def stop(self):
+        self._stop.set()
+
+
 class MockSource(FrameSource):
     """Детерминированный кадр 640x360 с подписью и тиком — для dev без сети."""
 

@@ -87,8 +87,10 @@ class ModbusDevice:
 
     def _request(self, pdu: bytes) -> bytes:
         self._tid = (self._tid + 1) & 0xFFFF
-        frame = struct.pack(">HHB", self._tid, 0, len(pdu) + 1) \
-            + bytes([self.unit]) + pdu
+        # Стандартный MBAP: trans(2) proto(2) len(2) unit(1) + PDU.
+        # Проверено на .58 (2026-12-03): 2-байтовый len отвечает стабильно;
+        # 1-байтовый (предыдущая версия) — устройство молчит.
+        frame = struct.pack(">HHHB", self._tid, 0, len(pdu) + 1, self.unit) + pdu
         s = socket.create_connection((self.host, self.port), timeout=10)
         try:
             s.sendall(frame)

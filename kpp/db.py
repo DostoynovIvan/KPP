@@ -24,8 +24,40 @@ class Car:
     region: str = "RU"
     allowed: bool = True
     notes: str = ""
+    valid_until: float = 0.0
     created_ts: float = 0.0
     updated_ts: float = 0.0
+
+
+@dataclass
+class Crossing:
+    """Своё событие проезда (KPP_CROSSINGS)."""
+    ts: float
+    cp: str            # entry|exit
+    plate: str = ""
+    conf: float = 0.0
+    in_db: bool = False
+    driver: str = ""
+    di: list = field(default_factory=list)
+    source: str = ""
+    frame: str = ""
+
+
+def ensure_kpp_crossings(repo) -> None:
+    """Additive: создать таблицу KPP_CROSSINGS если нет (Firebird)."""
+    if not hasattr(repo, "_conn"):
+        return  # InMemory — не нужно
+    ddl = ("create table KPP_CROSSINGS ("
+           " TS bigint, CP varchar(10), PLATE varchar(16), "
+           " CONF float, IN_DB smallint, DRIVER varchar(255), "
+           " DI varchar(8), SOURCE varchar(32), FRAME varchar(255))")
+    with repo._conn() as conn:
+        cur = conn.cursor()
+        cur.execute("select count(*) from rdb$relations "
+                    "where rdb$relation_name='KPP_CROSSINGS'")
+        if cur.fetchone()[0] == 0:
+            cur.execute(ddl)
+            conn.commit()
 
 
 @dataclass
@@ -81,6 +113,7 @@ class InMemoryRepo:
         self._cars: dict[str, Car] = {}
         self._visits: list[Visit] = []
         self._events: list[Event] = []
+        self._crossings: list[Crossing] = []
         self._n = 0
 
     def _next_id(self) -> int:
@@ -93,7 +126,7 @@ class InMemoryRepo:
 
     def upsert_car(self, plate: str, driver: str = "", car_model: str = "",
                    passport_no: str = "", region: str = "RU", allowed: bool = True,
-                   notes: str = "") -> Car:
+                   notes: str = "", valid_until: float = 0.0) -> Car:
         plate = normalize_plate(plate)
         now = self._clock()
         car = self._cars.get(plate)
@@ -106,6 +139,7 @@ class InMemoryRepo:
         car.region = region or car.region
         car.allowed = allowed
         car.notes = notes or car.notes
+        car.valid_until = valid_until or car.valid_until
         car.updated_ts = now
         return car
 
@@ -159,6 +193,27 @@ class InMemoryRepo:
     def recent_events(self, n: int = 50) -> list[Event]:
         return list(reversed(self._events[-n:]))
 
+    # ---- crossings (свои проезды)
+    def add_crossing(self, rec: dict) -> Crossing:
+        c = Crossing(ts=rec["ts"], cp=rec["cp"], plate=rec.get("plate", "") or "",
+                     conf=rec.get("conf", 0.0), in_db=bool(rec.get("in_db")),
+                     driver=rec.get("driver", ""), di=rec.get("di", []) or [],
+                     source=rec.get("source", ""), frame=rec.get("frame", ""))
+        self._crossings.append(c)
+        return c
+
+    def query_crossings(self, t0: float, t1: float,
+                        cp: Optional[str] = None,
+                        plates: Optional[list] = None,
+                        in_db: Optional[str] = None,
+                        limit: int = 5000) -> list[Crossing]:
+        out = [c for c in self._crossings if t0 <= c.ts < t1
+               and (cp is None or c.cp == cp)
+               and (not plates or c.plate in plates)
+               and (in_db is None
+                    or (in_db == "known") == c.in_db)]
+        return out[-int(limit):]
+
     def events_between(self, t0: float, t1: float,
                        kinds: Optional[set] = None) -> list[Event]:
         return [e for e in self._events if t0 <= e.ts < t1
@@ -192,24 +247,25 @@ class FirebirdRepo:
     def find_car(self, plate: str) -> Optional[Car]:
         with self._conn() as conn:
             cur = conn.cursor()
-            cur.execute("select ID, PLATE, DRIVER, CAR_MODEL, PASSPORT_NO, REGION, "
-                    "ALLOWED, NOTES, CREATED_TS, UPDATED_TS from KPP_CARS where PLATE=?",
+            cur.execute("select PLATE, DRIVER, CAR_MODEL, PASSPORT_NO, REGION, "
+                    "ALLOWED, NOTES, VALID_UNTIL, CREATED_TS, UPDATED_TS from KPP_CARS where PLATE=?",
                     [normalize_plate(plate)])
             row = cur.fetchone()
         if not row:
             return None
-        (cid, pl, drv, cm, pp, reg, alw, notes, cts, uts) = row
-        cid = 0  # KPP_CARS без ID: PLATE — primary key
-        return Car(plate=pl, id=cid, driver=drv or "", car_model=cm or "",
+        (pl, drv, cm, pp, reg, alw, notes, vu, cts, uts) = row
+        return Car(plate=pl, id=0, driver=drv or "", car_model=cm or "",
                    passport_no=pp or "", region=reg or "RU",
                    allowed=bool(alw), notes=notes or "",
+                   valid_until=(vu or 0) / 1000.0,
                    created_ts=(cts or 0) / 1000.0, updated_ts=(uts or 0) / 1000.0)
 
     def upsert_car(self, plate: str, driver: str = "", car_model: str = "",
                    passport_no: str = "", region: str = "RU", allowed: bool = True,
-                   notes: str = "") -> Car:
+                   notes: str = "", valid_until: float = 0.0) -> Car:
         plate = normalize_plate(plate)
         now_ms = int(time.time() * 1000)
+        vu_ms = int(valid_until * 1000) if valid_until else None
         with self._conn() as conn:
             cur = conn.cursor()
             cur.execute("select PLATE from KPP_CARS where PLATE=?", [plate])
@@ -217,17 +273,17 @@ class FirebirdRepo:
             if row:
                 cur.execute(
                     "update KPP_CARS set DRIVER=?, CAR_MODEL=?, PASSPORT_NO=?, "
-                    "REGION=?, ALLOWED=?, NOTES=?, UPDATED_TS=? where PLATE=?",
+                    "REGION=?, ALLOWED=?, NOTES=?, VALID_UNTIL=?, UPDATED_TS=? where PLATE=?",
                     [driver, car_model, passport_no, region, 1 if allowed else 0,
-                     notes, now_ms, plate])
+                     notes, vu_ms, now_ms, plate])
                 conn.commit()
                 return self.find_car(plate)
             cur.execute(
                 "insert into KPP_CARS (PLATE, DRIVER, CAR_MODEL, PASSPORT_NO, "
-                "REGION, ALLOWED, NOTES, CREATED_TS, UPDATED_TS) "
-                "values (?,?,?,?,?,?,?,?,?)",
+                "REGION, ALLOWED, NOTES, VALID_UNTIL, CREATED_TS, UPDATED_TS) "
+                "values (?,?,?,?,?,?,?,?,?,?)",
                 [plate, driver, car_model, passport_no, region,
-                 1 if allowed else 0, notes, now_ms, now_ms])
+                 1 if allowed else 0, notes, vu_ms, now_ms, now_ms])
             conn.commit()
         return self.find_car(plate)
 
@@ -236,12 +292,13 @@ class FirebirdRepo:
             cur = conn.cursor()
             cur.execute(
                 "select PLATE, DRIVER, CAR_MODEL, PASSPORT_NO, REGION, "
-                "ALLOWED, NOTES, CREATED_TS, UPDATED_TS from KPP_CARS order by PLATE")
+                "ALLOWED, NOTES, VALID_UNTIL, CREATED_TS, UPDATED_TS from KPP_CARS order by PLATE")
             out = []
-            for (pl, drv, cm, pp, reg, alw, notes, cts, uts) in cur.fetchall():
+            for (pl, drv, cm, pp, reg, alw, notes, vu, cts, uts) in cur.fetchall():
                 out.append(Car(plate=pl, id=0, driver=drv or "", car_model=cm or "",
                                passport_no=pp or "", region=reg or "RU",
                                allowed=bool(alw), notes=notes or "",
+                               valid_until=(vu or 0) / 1000.0,
                                created_ts=(cts or 0) / 1000.0,
                                updated_ts=(uts or 0) / 1000.0))
         return out
@@ -387,3 +444,56 @@ class FirebirdRepo:
                           actor=a or "", plate=pl or "", detail=d or "")
                     for (eid, ts, k, cp, a, pl, d) in cur.fetchall()
                     if kinds is None or k in kinds]
+
+    # ---- crossings (свои проезды)
+    def add_crossing(self, rec: dict) -> Crossing:
+        c = Crossing(ts=rec["ts"], cp=rec["cp"], plate=rec.get("plate", "") or "",
+                     conf=rec.get("conf", 0.0), in_db=bool(rec.get("in_db")),
+                     driver=rec.get("driver", "") or "",
+                     di=rec.get("di", []) or [],
+                     source=rec.get("source", "") or "",
+                     frame=rec.get("frame", "") or "")
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "insert into KPP_CROSSINGS (TS, CP, PLATE, CONF, IN_DB, "
+                "DRIVER, DI, SOURCE, FRAME) values (?,?,?,?,?,?,?,?,?)",
+                [int(c.ts * 1000), c.cp, c.plate[:16], c.conf,
+                 1 if c.in_db else 0, c.driver[:255],
+                 ",".join(str(int(x)) for x in c.di)[:8],
+                 c.source[:32], c.frame[:255]])
+            conn.commit()
+        return c
+
+    def query_crossings(self, t0: float, t1: float,
+                        cp: Optional[str] = None,
+                        plates: Optional[list] = None,
+                        in_db: Optional[str] = None,
+                        limit: int = 5000) -> list[Crossing]:
+        with self._conn() as conn:
+            cur = conn.cursor()
+            sql = (f"select first {int(limit)} TS, CP, PLATE, CONF, IN_DB, DRIVER, "
+                   "DI, SOURCE, FRAME from KPP_CROSSINGS "
+                   "where TS >= ? and TS < ?")
+            params: list = [int(t0 * 1000), int(t1 * 1000)]
+            if cp:
+                sql += " and CP = ?"
+                params.append(cp)
+            if plates:
+                marks = ",".join("?" * len(plates))
+                sql += f" and PLATE in ({marks})"
+                params += plates
+            if in_db == "known":
+                sql += " and IN_DB = 1"
+            elif in_db == "unknown":
+                sql += " and IN_DB = 0"
+            sql += " order by TS"
+            cur.execute(sql, params)
+            out = []
+            for (ts, cpc, pl, conf, indb, drv, di, src, frame) in cur.fetchall():
+                out.append(Crossing(ts=(ts or 0) / 1000.0, cp=cpc or "",
+                                    plate=pl or "", conf=conf or 0.0,
+                                    in_db=bool(indb), driver=drv or "",
+                                    di=[int(x) for x in (di or "").split(",") if x]
+                                    , source=src or "", frame=frame or ""))
+        return out

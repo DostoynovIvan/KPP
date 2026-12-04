@@ -36,11 +36,10 @@ def env(tmp_path):
     clock = Clock(1_700_000_000.0)
     dev = FakeDev()
     mon = ShadowMonitor(
-        fb_cfg={},  # LPR poll будет fail (нет базы) — это ок, не crash
         mb_host="127.0.0.1", mb_port=1, mb_unit=1,
         cams={"entry": FakeCam(), "exit": FakeCam()},
         log_dir=str(tmp_path),
-        poll_s=0.0, lpr_poll_s=99999, max_snaps_day=50,
+        poll_s=0.0, max_snaps_day=50,
         clock=clock, log=lambda *a: None)
     mon.dev = dev
     return mon, dev, clock, tmp_path
