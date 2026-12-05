@@ -41,6 +41,7 @@ class Crossing:
     di: list = field(default_factory=list)
     source: str = ""
     frame: str = ""
+    plateimg: str = ""     # кроп номера (путь)
 
 
 def ensure_kpp_crossings(repo) -> None:
@@ -50,14 +51,22 @@ def ensure_kpp_crossings(repo) -> None:
     ddl = ("create table KPP_CROSSINGS ("
            " TS bigint, CP varchar(10), PLATE varchar(16), "
            " CONF float, IN_DB smallint, DRIVER varchar(255), "
-           " DI varchar(8), SOURCE varchar(32), FRAME varchar(255))")
+           " DI varchar(8), SOURCE varchar(32), FRAME varchar(255), "
+           " PLATEIMG varchar(255))")
     with repo._conn() as conn:
         cur = conn.cursor()
         cur.execute("select count(*) from rdb$relations "
                     "where rdb$relation_name='KPP_CROSSINGS'")
         if cur.fetchone()[0] == 0:
             cur.execute(ddl)
-            conn.commit()
+        else:
+            # миграция: добавить PLATEIMG если отсутствует
+            try:
+                cur.execute("alter table KPP_CROSSINGS "
+                            "add PLATEIMG varchar(255)")
+            except Exception:
+                pass  # колонка уже есть
+        conn.commit()
 
 
 @dataclass
@@ -229,9 +238,19 @@ class InMemoryRepo:
         c = Crossing(ts=rec["ts"], cp=rec["cp"], plate=rec.get("plate", "") or "",
                      conf=rec.get("conf", 0.0), in_db=bool(rec.get("in_db")),
                      driver=rec.get("driver", ""), di=rec.get("di", []) or [],
-                     source=rec.get("source", ""), frame=rec.get("frame", ""))
+                     source=rec.get("source", ""), frame=rec.get("frame", ""),
+                     plateimg=rec.get("plateimg", "") or "")
         self._crossings.append(c)
         return c
+
+    def update_crossing(self, cross_ts: float, plate: str, conf: float,
+                        plateimg: str, in_db: Optional[bool] = None) -> None:
+        for c in self._crossings:
+            if abs(c.ts - cross_ts) < 0.002:
+                c.plate, c.conf, c.plateimg = plate, conf, plateimg
+                if in_db is not None:
+                    c.in_db = in_db
+                return
 
     def query_crossings(self, t0: float, t1: float,
                         cp: Optional[str] = None,
@@ -500,18 +519,38 @@ class FirebirdRepo:
                      driver=rec.get("driver", "") or "",
                      di=rec.get("di", []) or [],
                      source=rec.get("source", "") or "",
-                     frame=rec.get("frame", "") or "")
+                     frame=rec.get("frame", "") or "",
+                     plateimg=rec.get("plateimg", "") or "")
         with self._conn() as conn:
             cur = conn.cursor()
             cur.execute(
                 "insert into KPP_CROSSINGS (TS, CP, PLATE, CONF, IN_DB, "
-                "DRIVER, DI, SOURCE, FRAME) values (?,?,?,?,?,?,?,?,?)",
+                "DRIVER, DI, SOURCE, FRAME, PLATEIMG) values "
+                "(?,?,?,?,?,?,?,?,?,?)",
                 [int(c.ts * 1000), c.cp, c.plate[:16], c.conf,
                  1 if c.in_db else 0, c.driver[:255],
                  ",".join(str(int(x)) for x in c.di)[:8],
-                 c.source[:32], c.frame[:255]])
+                 c.source[:32], c.frame[:255], c.plateimg[:255]])
             conn.commit()
         return c
+
+    def update_crossing(self, cross_ts: float, plate: str, conf: float,
+                        plateimg: str, in_db: Optional[bool] = None) -> None:
+        """Улучшить строку проезда (повторный кадр той же машины)."""
+        with self._conn() as conn:
+            cur = conn.cursor()
+            if in_db is None:
+                cur.execute(
+                    "update KPP_CROSSINGS set PLATE=?, CONF=?, PLATEIMG=? "
+                    "where TS=?",
+                    [plate[:16], conf, plateimg[:255], int(cross_ts * 1000)])
+            else:
+                cur.execute(
+                    "update KPP_CROSSINGS set PLATE=?, CONF=?, PLATEIMG=?, "
+                    "IN_DB=? where TS=?",
+                    [plate[:16], conf, plateimg[:255], 1 if in_db else 0,
+                     int(cross_ts * 1000)])
+            conn.commit()
 
     def query_crossings(self, t0: float, t1: float,
                         cp: Optional[str] = None,
@@ -521,7 +560,7 @@ class FirebirdRepo:
         with self._conn() as conn:
             cur = conn.cursor()
             sql = (f"select first {int(limit)} TS, CP, PLATE, CONF, IN_DB, DRIVER, "
-                   "DI, SOURCE, FRAME from KPP_CROSSINGS "
+                   "DI, SOURCE, FRAME, PLATEIMG from KPP_CROSSINGS "
                    "where TS >= ? and TS < ?")
             params: list = [int(t0 * 1000), int(t1 * 1000)]
             if cp:
@@ -538,12 +577,13 @@ class FirebirdRepo:
             sql += " order by TS"
             cur.execute(sql, params)
             out = []
-            for (ts, cpc, pl, conf, indb, drv, di, src, frame) in cur.fetchall():
+            for (ts, cpc, pl, conf, indb, drv, di, src, frame, pimg) in cur.fetchall():
                 out.append(Crossing(ts=(ts or 0) / 1000.0, cp=cpc or "",
                                     plate=pl or "", conf=conf or 0.0,
                                     in_db=bool(indb), driver=drv or "",
                                     di=[int(x) for x in (di or "").split(",") if x]
-                                    , source=src or "", frame=frame or ""))
+                                    , source=src or "", frame=frame or "",
+                                    plateimg=pimg or ""))
         return out
 
     # ---- DI-история (замыкания/размыкания DI0–3)

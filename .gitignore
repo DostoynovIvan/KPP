@@ -11,3 +11,5 @@ creds/
 CREDS.md
 rtsp-creds.txt
 ^envs/
+shadow/crops/
+anpr-web/

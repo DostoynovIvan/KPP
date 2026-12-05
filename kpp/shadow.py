@@ -39,6 +39,7 @@ class ShadowMonitor:
                  lpr_dedup_s: float = 300.0,
                  max_snaps_day: int = 800,
                  lpr_scale: float = 1.0,
+                 car_session_gap_s: float = 60.0,
                  clock=time.time, log=print):
         self.cams = cams
         self.log_dir = log_dir
@@ -49,6 +50,7 @@ class ShadowMonitor:
         self.lpr_dedup_s = lpr_dedup_s
         self.max_snaps_day = max_snaps_day
         self.lpr_scale = lpr_scale
+        self.car_session_gap_s = car_session_gap_s
         self.clock = clock
         self.log = log
         self.dev = ModbusDevice(mb_host, mb_port, unit=mb_unit)
@@ -60,7 +62,9 @@ class ShadowMonitor:
         self._snaps_today = 0
         self._day = time.strftime("%Y%m%d", time.localtime())
         self._lpr_lock = threading.Lock()
+        self._sessions: dict = {}   # cam -> сессия одной машины (слияние кадров)
         os.makedirs(os.path.join(log_dir, "snaps"), exist_ok=True)
+        os.makedirs(os.path.join(log_dir, "crops"), exist_ok=True)
         p = os.path.join(log_dir, "di_log.csv")
         if not os.path.exists(p):
             with open(p, "w") as f:
@@ -154,7 +158,8 @@ class ShadowMonitor:
                      os.path.join(os.path.dirname(os.path.dirname(
                          os.path.abspath(__file__))),
                          "scripts", "lpr_snap.py"),
-                     frame_path, "--scale", str(self.lpr_scale)],
+                     frame_path, "--scale", str(self.lpr_scale),
+                     "--out-dir", os.path.join(self.log_dir, "crops")],
                     capture_output=True, text=True, timeout=120)
                 return json.loads(out.stdout.strip().splitlines()[-1])
             except Exception as e:
@@ -177,22 +182,49 @@ class ShadowMonitor:
                 continue
             res = self._lpr(path)
             plate, conf = res.get("plate"), res.get("conf", 0.0)
-            key = (name, plate)
-            last = self._last_lpr_done.get(key, 0)
-            rec = {"ts": now, "cp": name, "plate": plate, "conf": conf,
-                   "di": list(di_now) if di_now else None,
-                   "source": "camera-motion", "frame": path}
-            self._event("motion_lpr", **rec)
-            if plate and now - last > self.lpr_dedup_s:
-                self._last_lpr_done[key] = now
+            cands = res.get("candidates") or []
+            plateimg = res.get("plateimg") or ""
+            self._event("motion_lpr", cp=name, plate=plate, conf=conf,
+                        di=list(di_now) if di_now else None,
+                        source="camera-motion", frame=path)
+            if not cands or self.repo is None:
+                self.log(f"shadow: motion {name} plate={plate} conf={conf}")
+                return
+            # сессия одной машины: кадры в пределах car_session_gap_s —
+            # одна строка проезда, строка улучшается лучшими чтениями
+            ses = self._sessions.get(name)
+            if ses is None or now - ses["last_ts"] > self.car_session_gap_s:
+                car = self.repo.find_car(plate) if plate else None
+                rec = {"ts": now, "cp": name, "plate": plate or "",
+                       "conf": conf, "in_db": car is not None,
+                       "driver": (car.driver if car else ""),
+                       "di": list(di_now) if di_now else [],
+                       "source": "camera-motion", "frame": path,
+                       "plateimg": plateimg}
                 try:
-                    car = self.repo.find_car(plate) if self.repo else None
-                    rec["in_db"] = car is not None
-                    rec["driver"] = (car.driver if car else "")
-                    if self.repo:
-                        self.repo.add_crossing(rec)
+                    c = self.repo.add_crossing(rec)
+                    self._sessions[name] = {"last_ts": now,
+                                            "cross_ts": c.ts,
+                                            "best_conf": conf,
+                                            "best_plate": plate or "",
+                                            "best_img": plateimg}
                 except Exception as e:
                     self.log(f"shadow: crossing save fail: {e!r}")
+            else:
+                if plate and conf > ses["best_conf"]:
+                    try:
+                        car = self.repo.find_car(plate)
+                        self.repo.update_crossing(
+                            ses["cross_ts"], plate, conf,
+                            plateimg or ses["best_img"],
+                            car is not None)
+                        ses["best_conf"] = conf
+                        ses["best_plate"] = plate
+                        if plateimg:
+                            ses["best_img"] = plateimg
+                    except Exception as e:
+                        self.log(f"shadow: crossing upd fail: {e!r}")
+                ses["last_ts"] = now
             self.log(f"shadow: motion {name} plate={plate} conf={conf}")
 
     # ------------------------------------------------------------------ run

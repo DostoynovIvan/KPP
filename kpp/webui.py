@@ -24,7 +24,8 @@ class AppState:
     def __init__(self, engine: EventEngine, repo: Repo,
                  cams: dict[str, FrameSource],
                  user: str, password: str, dry_run: bool,
-                 di_device=None, di_count: int = 4):
+                 di_device=None, di_count: int = 4,
+                 media_dirs: Optional[list[str]] = None):
         self.engine = engine
         self.repo = repo
         self.cams = cams
@@ -33,6 +34,7 @@ class AppState:
         self.dry_run = dry_run
         self.di_device = di_device      # ModbusDevice | None (read-only FC2)
         self.di_count = di_count
+        self.media_dirs = media_dirs or []   # каталоги снапов/кропов
 
 
 DI_LABELS = {
@@ -204,7 +206,7 @@ HTML = """<!doctype html>
 <div class="card">
  <h3 style="margin:0 0 8px">Последние проезды (наши данные)</h3>
  <table id="crossings">
-  <tr><th>Время</th><th>КПП</th><th>Номер</th><th>Conf</th><th>В базе</th><th>Источник</th></tr>
+  <tr><th>Время</th><th>КПП</th><th>Номер</th><th>Кадр номера</th><th>Conf</th><th>В базе</th><th>Водитель</th><th>Источник</th></tr>
  </table>
 </div>
 <div class="card" style="margin-top:14px">
@@ -355,11 +357,26 @@ async function loadTraffic(){
     while (tb.rows.length > 1) tb.deleteRow(-1);
     for (const c of cj.slice(0, 100)){
       const tr = document.createElement('tr');
+      const plateCell = (c.plate ? '<b>'+c.plate+'</b>' +
+        (c.ok ? '' : ' <span class="tag bad" title="не соответствует формату или низкий conf">недочит</span>')
+        : '—') +
+        (c.driver ? '<div class="small" style="color:#8aa">'+c.driver+'</div>' : '');
+      let img = '—';
+      if (c.plateimg){
+        const fn = c.plateimg.split('/').slice(-2).join('/');
+        img = '<img src="/media/'+fn+'" style="max-height:26px;cursor:pointer" '
+          + 'onclick="openSnap(this)" title="открыть">';
+      } else if (c.frame){
+        const fn = c.frame.split('/').slice(-2).join('/');
+        img = '<img src="/media/'+fn+'" style="max-height:26px;cursor:pointer" '
+          + 'onclick="openSnap(this)" title="кадр">';
+      }
       tr.innerHTML = '<td>'+new Date(c.ts*1000).toLocaleString('ru')+'</td><td>'+c.cp+
-        '</td><td>'+(c.plate||'—')+'</td><td>'+(c.conf?Math.round(c.conf*100)+'%':'—')+
-        '</td><td class="'+(c.in_db?'ok':'bad')+'">'+(c.in_db?'да':'нет')+'</td><td>'+c.source+'</td>';
+        '</td><td>'+plateCell+'</td><td>'+img+'</td><td>'+(c.conf?Math.round(c.conf*100)+'%':'—')+
+        '</td><td class="'+(c.in_db?'ok':'bad')+'">'+(c.in_db?'да':'нет')+'</td><td>'+(c.driver||'—')+'</td><td>'+c.source+'</td>';
       tb.appendChild(tr);
     }
+    window.openSnap = function(im){ window.open(im.src, '_blank'); };
     const vr = await fetch('/api/visits'); const vj = await vr.json();
     const tv = document.getElementById('visits');
     while (tv.rows.length > 1) tv.deleteRow(-1);
@@ -506,9 +523,33 @@ def make_app(app: AppState) -> FastAPI:
     def crossings():
         now = time.time()
         rows = app.repo.query_crossings(now - 7 * 86400, now, limit=300)
-        return [{"ts": c.ts, "cp": c.cp, "plate": c.plate, "conf": c.conf,
-                 "in_db": c.in_db, "driver": c.driver, "source": c.source}
-                for c in reversed(rows)]
+        out = []
+        for c in reversed(rows):
+            # качество: RU-формат + conf >= 0.6 -> ок; иначе пометка "недочит"
+            kind = ""
+            try:
+                from .plate import classify
+                kind = classify(c.plate)
+            except Exception:
+                pass
+            out.append({
+                "ts": c.ts, "cp": c.cp, "plate": c.plate, "conf": c.conf,
+                "in_db": c.in_db, "driver": c.driver, "source": c.source,
+                "kind": kind, "frame": c.frame, "plateimg": c.plateimg,
+                "ok": kind in ("RU", "KZ", "BY", "EU") and c.conf >= 0.6})
+        return out
+
+    @api.get("/media/{filename:path}", dependencies=[Depends(_check_auth)])
+    def media(filename: str):
+        """Снапы и кропы номеров (только каталоги из AppState.media_dirs)."""
+        import os.path as _p
+        from starlette.responses import FileResponse
+        for d in app.media_dirs:
+            d = _p.realpath(d)
+            full = _p.realpath(_p.join(d, filename))
+            if full.startswith(d + _p.sep) and _p.isfile(full):
+                return FileResponse(full)
+        raise HTTPException(404, "not found")
 
     @api.post("/api/pass", dependencies=[Depends(_check_auth)])
     async def create_pass(req: PassReq):

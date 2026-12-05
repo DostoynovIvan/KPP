@@ -135,12 +135,15 @@ def build(config: dict):
     threading.Thread(target=_tick, daemon=True).start()
 
     ui = config.get("ui", {})
+    # UI строит URL /media/{crops|snaps}/имя.jpg -> корень shadow/
+    media_dirs = [os.path.join(BASE, "shadow")]
     app = make_app(AppState(engine=engine, repo=repo, cams=cams,
                             user=ui.get("user", "kpp"),
                             password=ui.get("pass", "kpp-dev"),
                             dry_run=dry_run,
                             di_device=di_device,
-                            di_count=mb.get("di_count", 4)))
+                            di_count=mb.get("di_count", 4),
+                            media_dirs=media_dirs))
     return app, ui, recognizer, repo
 
 
