@@ -25,7 +25,8 @@ from .modbus import ModbusDevice
 
 CSV_COLS = ["ts", "iso", "di0", "di1", "di2", "di3", "di4", "di5", "di6", "di7"]
 
-LPR_PY = "/home/ivan/.miniforge/envs/ocr/bin/python"
+LPR_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                      "envs", "anpr", "bin", "python")
 
 
 class ShadowMonitor:
@@ -37,7 +38,7 @@ class ShadowMonitor:
                  motion_thresh: float = 0.012,
                  lpr_dedup_s: float = 300.0,
                  max_snaps_day: int = 800,
-                 lpr_scale: float = 1.5,
+                 lpr_scale: float = 1.0,
                  clock=time.time, log=print):
         self.cams = cams
         self.log_dir = log_dir

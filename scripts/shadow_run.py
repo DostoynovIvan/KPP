@@ -54,10 +54,12 @@ def main():
             scheme, _, rest = url.partition("://")
             if rest.startswith("@"):
                 url = scheme + "://" + rtsp_creds + rest
+        snap_width = int(sh.get("snap_width", 1280))
         if not url:
             cams[name] = MockSource(name.upper())
         else:
-            cams[name] = RTSPSource(url)
+            # 1280px: номер в кадре >=~200px -> детектор anpr-pipeline видит
+            cams[name] = RTSPSource(url, width=snap_width, quality=80)
 
     mb = cfg.get("modbus", {})
     mon = ShadowMonitor(mb["host"], mb.get("port", 502),
