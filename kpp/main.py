@@ -87,8 +87,19 @@ def build(config: dict):
 
     # --- камеры (dev_cams=true — mock-камеры без сети)
     use_mock = bool(config.get("dev_cams", False))
+    # RTSP-креды из rtsp-creds.txt (0600): в конфиге — без пароля (rtsp://@host:554/...)
+    rtsp_creds = ""
+    try:
+        rtsp_creds = open(os.path.join(os.path.dirname(__file__), "..",
+                                       "rtsp-creds.txt")).read().strip()
+    except OSError:
+        pass
     cams = {}
     for name, url in config.get("cameras", {}).items():
+        if rtsp_creds and "://" in url:
+            scheme, _, rest = url.partition("://")
+            if rest.startswith("@"):
+                url = scheme + "://" + rtsp_creds + rest
         if use_mock or not url:
             cams[name] = MockSource(name.upper())
         elif url.startswith("http"):

@@ -42,8 +42,18 @@ def main():
     ensure_kpp_di_events(repo)
 
     # камеры: медiamtx :8554 (собственные сессии)
+    # RTSP-креды из rtsp-creds.txt (0600): в конфиге — без пароля (rtsp://@host:554/...)
+    rtsp_creds = ""
+    try:
+        rtsp_creds = open(os.path.join(ROOT, "rtsp-creds.txt")).read().strip()
+    except OSError:
+        pass
     cams = {}
     for name, url in cfg.get("cameras", {}).items():
+        if rtsp_creds and "://" in url:
+            scheme, _, rest = url.partition("://")
+            if rest.startswith("@"):
+                url = scheme + "://" + rtsp_creds + rest
         if not url:
             cams[name] = MockSource(name.upper())
         else:
