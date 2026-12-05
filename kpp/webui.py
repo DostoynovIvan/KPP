@@ -320,8 +320,8 @@ async function loadCars(){
     tr.innerHTML = '<td>'+c.plate+'</td><td>'+esc(c.driver||'')+'</td><td>'+esc(c.org||'')+
       '</td><td>'+esc(c.pass_no||'')+'</td><td>'+(c.valid_until?new Date(c.valid_until*1000).toLocaleDateString('ru'):'—')+
       '</td><td class="'+(c.allowed?'ok':'bad')+'">'+(c.allowed?'да':'нет')+'</td><td>'+esc(c.notes||'')+
-      '</td><td><button class="st" onclick=\\"editCar(\''+c.plate+'\')\\">изм</button> '+
-      '<button class="close" onclick=\\"delCar(\''+c.plate+'\')\\">удал</button></td>';
+      '</td><td><button class="st" onclick=\\"editCar(\\''+c.plate+'\\')\\">изм</button> '+
+      '<button class="close" onclick=\\"delCar(\\''+c.plate+'\\')\\">удал</button></td>';
     tb.appendChild(tr);
   }
   document.getElementById('cars-count').textContent = 'машин: '+n;
