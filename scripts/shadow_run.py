@@ -17,7 +17,8 @@ sys.path.insert(0, ROOT)
 def main():
     import logging
     from kpp.cameras import MockSource, RTSPSource
-    from kpp.db import FirebirdRepo, InMemoryRepo, ensure_kpp_crossings
+    from kpp.db import (FirebirdRepo, InMemoryRepo, ensure_kpp_crossings,
+                    ensure_kpp_di_events)
     from kpp.shadow import ShadowMonitor
 
     logging.basicConfig(level=logging.INFO,
@@ -38,6 +39,7 @@ def main():
     else:
         repo = InMemoryRepo()
     ensure_kpp_crossings(repo)
+    ensure_kpp_di_events(repo)
 
     # камеры: медiamtx :8554 (собственные сессии)
     cams = {}

@@ -79,6 +79,20 @@ class ShadowMonitor:
         with open(os.path.join(self.log_dir, "di_log.csv"), "a") as f:
             f.write(",".join([f"{ts:.0f}", iso] + [str(x) for x in b]) + "\n")
 
+    # ------------------------------------------------------------------ DI history
+    def _di_history(self, ts: float, prev: list[int], cur: list[int]):
+        """Каждое замыкание/размыкание DI0-3 — строка в KPP_DI_EVENTS."""
+        if self.repo is None:
+            return
+        for di in range(4):
+            a = prev[di] if di < len(prev) else 0
+            b = cur[di] if di < len(cur) else 0
+            if a != b:
+                try:
+                    self.repo.add_di_event(ts, di, b)
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"shadow: di_history fail: {e!r}")
+
     # ------------------------------------------------------------------ snaps
     def _snap(self, tag: str) -> dict:
         today = time.strftime("%Y%m%d", time.localtime())
@@ -194,6 +208,7 @@ class ShadowMonitor:
                     snaps = self._snap("edge")
                     self._event("di_edge", prev=self._last, cur=di_cur,
                                 snaps=snaps)
+                    self._di_history(ts, self._last, di_cur)
                 self._last = di_cur
             try:
                 self._check_crossings(di_cur)

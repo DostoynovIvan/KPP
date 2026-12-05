@@ -23,13 +23,24 @@ from .plate import normalize_plate
 class AppState:
     def __init__(self, engine: EventEngine, repo: Repo,
                  cams: dict[str, FrameSource],
-                 user: str, password: str, dry_run: bool):
+                 user: str, password: str, dry_run: bool,
+                 di_device=None, di_count: int = 4):
         self.engine = engine
         self.repo = repo
         self.cams = cams
         self.user = user
         self.password = password
         self.dry_run = dry_run
+        self.di_device = di_device      # ModbusDevice | None (read-only FC2)
+        self.di_count = di_count
+
+
+DI_LABELS = {
+    0: "въезд · датчик 1",
+    1: "въезд · датчик 2",
+    2: "выезд · датчик 1",
+    3: "выезд · датчик 2",
+}
 
 
 def _check_auth(request: Request,
@@ -102,7 +113,12 @@ HTML = """<!doctype html>
  table{width:100%;border-collapse:collapse;font-size:13px}
  td,th{border-bottom:1px solid #2a3547;padding:5px 6px;text-align:left}
  .tag{padding:1px 7px;border-radius:8px;font-size:11px;background:#243447}
- .auto{background:#1f7a3d}.manual{background:#4a3b12;color:#ffd76a}
+.auto{background:#1f7a3d}.manual{background:#4a3b12;color:#ffd76a}
+ .lamp{display:inline-block;width:22px;height:22px;border-radius:50%;vertical-align:middle}
+ .lamp-on{background:#37e06b;box-shadow:0 0 12px #37e06b}
+ .lamp-off{background:#4a2222;box-shadow:inset 0 0 0 2px #2a3547}
+ .lamp-txt{font-weight:600;margin-left:8px}
+ .di-row td{padding:8px}
  .dry{background:#3d2c14;color:#ffce7a}
  input[type=text],input[type=number],input[type=datetime-local],select{
    padding:8px;border-radius:8px;border:0;background:#0d1117;color:#fff;font-size:14px}
@@ -116,6 +132,7 @@ HTML = """<!doctype html>
  <div class="tab on" onclick="showTab(0)">Камеры</div>
  <div class="tab" onclick="showTab(1)">База</div>
  <div class="tab" onclick="showTab(2)">Проезды</div>
+ <div class="tab" onclick="showTab(3)">DI</div>
 </div>
 
 <div id="tab0">
@@ -196,10 +213,31 @@ HTML = """<!doctype html>
 </div>
 </div>
 
+<div id="tab3" class="hidden">
+<div class="card">
+ <h3 style="margin:0 0 4px">Датчики DI0–DI3 (контроллер .58, Modbus FC2)</h3>
+ <div id="di-status" style="color:#8fa1b8;font-size:12px;margin-bottom:10px">…</div>
+ <table id="di-table">
+  <tr><th>Лампочка</th><th>Вход</th><th>Назначение</th><th>Состояние</th></tr>
+  <tr class="di-row"><td><span id="di-lamp-0" class="lamp lamp-off"></span></td><td>DI0</td><td>въезд · датчик 1</td><td id="di-lbl-0" class="lamp-txt bad">…</td></tr>
+  <tr class="di-row"><td><span id="di-lamp-1" class="lamp lamp-off"></span></td><td>DI1</td><td>въезд · датчик 2</td><td id="di-lbl-1" class="lamp-txt bad">…</td></tr>
+  <tr class="di-row"><td><span id="di-lamp-2" class="lamp lamp-off"></span></td><td>DI2</td><td>выезд · датчик 1</td><td id="di-lbl-2" class="lamp-txt bad">…</td></tr>
+  <tr class="di-row"><td><span id="di-lamp-3" class="lamp lamp-off"></span></td><td>DI3</td><td>выезд · датчик 2</td><td id="di-lbl-3" class="lamp-txt bad">…</td></tr>
+ </table>
+</div>
+<div class="card" style="margin-top:14px">
+ <h3 style="margin:0 0 8px">История замыканий/размыканий DI0–DI3 (последние 300)</h3>
+ <table id="di-history">
+  <tr><th>Время</th><th>Вход</th><th>Событие</th></tr>
+ </table>
+</div>
+</div>
+
 <script>
 function showTab(n){
   document.querySelectorAll('.tabs .tab').forEach((t,i)=>t.classList.toggle('on', i===n));
-  for(let i=0;i<3;i++) document.getElementById('tab'+i).classList.toggle('hidden', i!==n);
+  for(let i=0;i<4;i++) document.getElementById('tab'+i).classList.toggle('hidden', i!==n);
+  if(n===3) loadDi();
 }
 async function act(cp, kind){
   const r = await fetch('/api/'+cp+'/'+kind, {method:'POST', headers:{'Content-Type':'application/json'},
@@ -333,8 +371,37 @@ async function loadTraffic(){
     }
   }catch(e){ console.error(e); }
 }
+async function loadDi(){
+  try {
+    const r = await fetch('/api/di'); const j = await r.json();
+    for (let i=0;i<4;i++){
+      const el = document.getElementById('di-lamp-'+i);
+      const lbl = document.getElementById('di-lbl-'+i);
+      const on = j.ok && j.bits && j.bits[i];
+      el.className = 'lamp ' + (on ? 'lamp-on' : 'lamp-off');
+      if (j.ok){
+        lbl.textContent = on ? 'замкнуто' : 'разомкнуто';
+        lbl.className = 'lamp-txt ' + (on ? 'ok' : 'bad');
+      } else { lbl.textContent = 'нет ответа'; lbl.className = 'lamp-txt bad'; }
+    }
+    const st = document.getElementById('di-status');
+    st.textContent = j.ok ? ('опрос OK · ' + new Date().toLocaleTimeString('ru')) : 'нет ответа от контроллера .58';
+    st.className = j.ok ? 'ok' : 'bad';
+    const hr = await fetch('/api/di/history'); const hj = await hr.json();
+    const tb = document.getElementById('di-history');
+    while (tb.rows.length > 1) tb.deleteRow(-1);
+    for (const e of hj.slice(0, 300)){
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td>' + new Date(e.ts*1000).toLocaleString('ru') + '</td><td>DI' + e.di +
+        '</td><td class="' + (e.state ? 'ok' : 'bad') + '">' +
+        (e.state ? 'замкнуто' : 'разомкнуто') + '</td>';
+      tb.appendChild(tr);
+    }
+  } catch(e){ console.error(e); }
+}
 setInterval(refresh, 2000); refresh();
 loadCars(); loadTraffic(); setInterval(loadTraffic, 15000);
+setInterval(() => { if (!document.getElementById('tab3').classList.contains('hidden')) loadDi(); }, 2000);
 </script></body></html>"""
 
 
@@ -474,6 +541,30 @@ def make_app(app: AppState) -> FastAPI:
                         taxi="Такси" in (car.notes or ""))
         png = render_card(pass_no, inp, _t.time())
         return Response(content=png, media_type="image/png")
+
+    @api.get("/api/di", dependencies=[Depends(_check_auth)])
+    def di_now():
+        """Текущее состояние DI0-3 (живой read-only FC2 с .58)."""
+        bits = [0, 0, 0, 0]
+        ok = False
+        if app.di_device is not None:
+            try:
+                raw = app.di_device.read_bits(2, 0, app.di_count)
+                if raw:
+                    ok = True
+                    for i in range(app.di_count):
+                        bits[i] = raw[i] if i < len(raw) else 0
+            except Exception as e:  # noqa: BLE001
+                bits = [0, 0, 0, 0]
+        return {"ok": ok, "bits": bits}
+
+    @api.get("/api/di/history", dependencies=[Depends(_check_auth)])
+    def di_history(limit: int = 300):
+        limit = max(1, min(int(limit), 1000))
+        out = []
+        for e in app.repo.recent_di_events(limit):
+            out.append({"ts": e.ts, "di": e.di, "state": e.state})
+        return out
 
     @api.get("/api/state", dependencies=[Depends(_check_auth)])
     def state():

@@ -99,6 +99,13 @@ def build(config: dict):
     # --- распознаватель (фаза 1: mock; DI пока не подключены)
     recognizer = MockRecognizer()
 
+    # --- живое чтение DI для вкладки DI в UI (read-only FC2)
+    di_device = None
+    if mb.get("enabled") and not use_mock:
+        from .modbus import ModbusDevice
+        di_device = ModbusDevice(host=mb["host"], port=mb.get("port", 502),
+                                 unit=mb.get("unit", 1))
+
     # --- DI-поллер (фаза 2: живой Modbus .58; включается явным di_poll=true
     #     после монтажа датчиков; shadow-монитор отдельно логирует DI)
     if mb.get("enabled") and mb.get("poll_s") and not use_mock and config.get("di_poll", False):
@@ -120,7 +127,9 @@ def build(config: dict):
     app = make_app(AppState(engine=engine, repo=repo, cams=cams,
                             user=ui.get("user", "kpp"),
                             password=ui.get("pass", "kpp-dev"),
-                            dry_run=dry_run))
+                            dry_run=dry_run,
+                            di_device=di_device,
+                            di_count=mb.get("di_count", 4)))
     return app, ui, recognizer, repo
 
 
