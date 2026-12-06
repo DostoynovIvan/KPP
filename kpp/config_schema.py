@@ -190,6 +190,17 @@ def validate_config(cfg: dict) -> tuple[bool, list[str]]:
         _err(errors, "dev_cams", "bool")
     if "di_poll" in cfg and not isinstance(cfg["di_poll"], bool):
         _err(errors, "di_poll", "bool (включение DI-контуром)")
+    if "api" in cfg:
+        api = cfg["api"]
+        if not isinstance(api, dict):
+            _err(errors, "api", "объект {enabled, rate_limit_per_min}")
+        else:
+            if "enabled" in api and not isinstance(api["enabled"], bool):
+                _err(errors, "api.enabled", "bool")
+            r = api.get("rate_limit_per_min")
+            if r is not None and (not isinstance(r, int)
+                                  or not 1 <= r <= 100000):
+                _err(errors, "api.rate_limit_per_min", "целое 1..100000")
 
     # --- repo
     repo = cfg.get("repo", {})

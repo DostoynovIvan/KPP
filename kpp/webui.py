@@ -81,6 +81,8 @@ def _classify_restart_v3(old: dict, new: dict) -> list[str]:
             continue  # hot (checkpoints.<cp>.logic.*)
         if parts[0] == "shadow":
             continue  # hot (kpp-shadow перечитывает config)
+        if parts[0] == "api":
+            continue  # hot (7.3: флаг /v1 + rate-limit применяются сразу)
         if parts[0] == "anpr":
             u = (RESTART_ANPR_WEB if len(parts) > 1 and parts[1] in
                  ("formats", "detector_conf_threshold") else RESTART_ANPR_FEED)
@@ -116,6 +118,19 @@ class AppState:
         self._cfg_lock = threading.Lock()
         self.watcher = None            # ConfigWatcher (ставит main.py)
         self.di_poller = None          # DIPoller (ставит main.py; hot-rebuild)
+        # фАЗА 7.3: API-токены + /v1 (tokens.db рядом с config.json, 0600)
+        self.tokens = None
+        if cfg_path:
+            try:
+                from .tokens import TokenStore
+                self.tokens = TokenStore(
+                    os.path.join(os.path.dirname(os.path.abspath(cfg_path)),
+                                 "tokens.db"))
+            except Exception:  # noqa: BLE001 — токены не роняют сервис
+                self.tokens = None
+        api0 = (raw_config or config or {}).get("api") or {}
+        self.v1_enabled = bool(api0.get("enabled", True)) \
+            if isinstance(api0, dict) else True
         self.restart_token = uuid.uuid4().hex
         self.last_save = None          # {ts, actor, paths}
         # фАЗА 7.1b: self._cfg — config с диска как есть (v3 при disk v3);
@@ -158,6 +173,10 @@ class AppState:
         cfg — v2-форма (для движка); raw — config с диска как есть (v3 при
         disk v3), чтобы self._cfg оставался в форме диска (UI/API v3-натив).
         """
+        # фАЗА 7.3: api.enabled / rate-limit — hot (флаг /v1 на каждый запрос)
+        api0 = cfg.get("api") if isinstance(cfg.get("api"), dict) else None
+        if api0 is not None:
+            self.v1_enabled = bool(api0.get("enabled", True))
         ui = cfg.get("ui", {})
         mb = cfg.get("modbus", {})
         auto_global = cfg.get("auto_open", self.engine.auto_open)
@@ -464,6 +483,12 @@ def _check_auth(request: Request,
     if not (u == app.user and p == app.password):
         raise HTTPException(401, "bad credentials")
     return u
+
+
+class TokCreateReq(BaseModel):
+    name: str
+    scopes: list[str] = []
+    ttl: str = "30d"
 
 
 class OpenReq(BaseModel):
@@ -803,6 +828,29 @@ HTML = """<!doctype html>
     <input type="text" data-path="repo.user" style="width:100px">
     <input type="password" data-path="repo.password" placeholder="•••• (пусто = не менять)" style="width:160px" autocomplete="new-password">
     <div class="hint">Адрес, порт, путь к базе, логин, пароль (write-only). Рестарт: kpp + shadow.</div></div>
+  <div class="fld"><label>Публичный REST /v1 (API-токены)</label>
+    <label style="font-weight:400"><input type="checkbox" data-path="api.enabled"> /v1 включён</label>
+    rate-limit <input type="number" data-path="api.rate_limit_per_min" style="width:80px"> req/min (per-IP)
+    <div class="hint">Публичное API /v1 — только по токенам; UI — локальный Basic. Hot: без рестарта.</div>
+    <div id="tok-box" style="width:100%;margin-top:8px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <input type="text" id="tok-name" style="width:180px" placeholder="имя (bitrix-integration)">
+        <select id="tok-ttl" style="width:90px">
+          <option value="1d">1 день</option>
+          <option value="30d" selected>30 дней</option>
+          <option value="1y">1 год</option>
+          <option value="never">без срока</option>
+        </select>
+        <button class="st" onclick="tokCreate()">+ Создать</button>
+      </div>
+      <div style="margin-top:6px" id="tok-scopes"></div>
+      <div id="tok-onetime" style="display:none;margin-top:8px;padding:8px;border:1px solid #2ecc71;border-radius:6px;white-space:pre-wrap;word-break:break-all"></div>
+      <div style="overflow-x:auto;margin-top:8px"><table id="tok-table" class="t">
+        <tr><th>Имя</th><th>Prefix</th><th>Scopes</th><th>Создан</th><th>До</th><th>Последний вызов</th><th>Статус</th><th></th></tr>
+      </table></div>
+      <div id="tok-audit" style="display:none;margin-top:8px;max-height:220px;overflow-y:auto;font-size:12px" class="mono"></div>
+    </div>
+  </div>
 </div>
 </div>
 
@@ -910,6 +958,30 @@ HTML = """<!doctype html>
     <input type="text" data-path="repo.user" style="width:100px">
     <input type="password" data-path="repo.password" placeholder="•••• (пусто = не менять)" style="width:160px" autocomplete="new-password">
     <div class="hint">Адрес, порт, путь к базе, логин, пароль (write-only). Рестарт: kpp + shadow.</div></div>
+  <div class="fld"><label>Публичный REST /v1 (API-токены)</label>
+    <label style="font-weight:400"><input type="checkbox" data-path="api.enabled"> /v1 включён</label>
+    rate-limit <input type="number" data-path="api.rate_limit_per_min" style="width:80px"> req/min (per-IP)
+    <div class="hint">Публичное API /v1 (crossings/analytics/vehicles/db/actuate/config) — только по токенам; UI остаётся на локальном Basic. Hot: без рестарта. Откат — выключить флажок.</div></div>
+  <div class="fld"><label>API-токены (публичный /v1)</label>
+    <div id="tok-box" style="width:100%">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <input type="text" id="tok-name" style="width:180px" placeholder="имя (bitrix-integration)">
+        <select id="tok-ttl" style="width:90px">
+          <option value="1d">1 день</option>
+          <option value="30d" selected>30 дней</option>
+          <option value="1y">1 год</option>
+          <option value="never">без срока</option>
+        </select>
+        <button class="st" onclick="tokCreate()">+ Создать</button>
+      </div>
+      <div style="margin-top:6px" id="tok-scopes"></div>
+      <div id="tok-onetime" style="display:none;margin-top:8px;padding:8px;border:1px solid #2ecc71;border-radius:6px;white-space:pre-wrap;word-break:break-all"></div>
+      <div style="overflow-x:auto;margin-top:8px"><table id="tok-table" class="t">
+        <tr><th>Имя</th><th>Prefix</th><th>Scopes</th><th>Создан</th><th>До</th><th>Последний вызов</th><th>Статус</th><th></th></tr>
+      </table></div>
+      <div id="tok-audit" style="display:none;margin-top:8px;max-height:220px;overflow-y:auto;font-size:12px" class="mono"></div>
+    </div>
+    <div class="hint">Скоп: read-only — по умолчанию. write:config / control:actuator — с подтверждением (публичная поверхность). Значение токена показывается ОДИН раз при создании/ротации — храните его в секретах. Audit: последние 200 вызовов (ts, IP, endpoint, scope, status).</div></div>
 </div>
 </div>
 </div>
@@ -1887,7 +1959,100 @@ async function loadCfg(){
     _cfgToken = j.restart_token;
     _cfgCreds = j.creds||{};
     renderCfg(j.config); statusCfg(j);
+    renderTokens();
   }catch(e){ console.error(e); }
+}
+// ----------------------------------------------------------------- токены (7.3)
+const TOK_SCOPES = ['read:crossings','read:analytics','read:vehicles','read:db','write:config','control:actuator','admin'];
+const TOK_SCOPE_HINTS = {
+  'read:crossings':'проезды (read-only)','read:analytics':'аналитика (read-only)',
+  'read:vehicles':'база машин (read-only)','read:db':'данные KPP_* (read-only)',
+  'write:config':'изменение config /v1 (ОСТОРОЖНО)','control:actuator':'открытие/закрытие шлагбаума (ОСТОРОЖНО)',
+  'admin':'управление токенами'};
+function tokRenderScopes(){
+  const box = document.getElementById('tok-scopes'); if(!box) return;
+  box.innerHTML = TOK_SCOPES.map(s=>
+    '\u003clabel style="font-weight:400;margin-right:10px;display:inline-block"\u003e'+
+    '\u003cinput type="checkbox" class="tok-scope" value="'+s+'"'+(s==='read:crossings'?' checked':'')+'\u003e '+s+' \u003csPAN STYLE="opacity:.6"\u003e'+TOK_SCOPE_HINTS[s]+'\u003c/span\u003e\u003c/label\u003e').join('');
+}
+function tokSelected(){
+  return Array.from(document.querySelectorAll('.tok-scope:checked')).map(e=>e.value);
+}
+function tokShowOnetime(token, note){
+  const el = document.getElementById('tok-onetime'); if(!el) return;
+  el.style.display = 'block';
+  el.textContent = 'ТОКЕН (показывается ОДИН раз):\\n' + token + '\\n\\n' + (note||'') +
+    '\\nСохраните его в секретах (Vault/Bitrix) — повторно показать нельзя.';
+}
+function tokHideOnetime(){
+  const el = document.getElementById('tok-onetime'); if(el) el.style.display = 'none';
+}
+async function renderTokens(){
+  try{
+    const r = await fetch('/api/tokens'); const j = await r.json();
+    const t = document.getElementById('tok-table'); if(!t) return;
+    tokRenderScopes();
+    t.innerHTML = t.rows[0].outerHTML + (j.tokens||[]).map(x=>{
+      const st = x.revoked ? '\u003cSPAN STYLE="color:#ff8f8f"\u003eотозван\u003c/span\u003e' : '\u003cSPAN STYLE="color:#7fd87f"\u003eактивен\u003c/span\u003e';
+      return '\u003ctr\u003e\u003ctd\u003e'+_esc3(x.name)+'\u003c/td\u003e\u003ctd class="mono"\u003e'+_esc3(x.id)+'\u003c/td\u003e'+
+        '\u003ctd\u003e'+_esc3((x.scopes||[]).join(', '))+'\u003c/td\u003e\u003ctd\u003e'+_esc3(x.created_at||'')+'\u003c/td\u003e'+
+        '\u003ctd\u003e'+_esc3(x.expires_at||'без срока')+'\u003c/td\u003e\u003ctd\u003e'+_esc3(x.last_used_at||'—')+'\u003c/td\u003e'+
+        '\u003ctd\u003e'+st+'\u003c/td\u003e\u003ctd\u003e'+
+        (x.revoked?'':'\u003cbutton class="st" onclick="tokAudit(\\''+x.id+'\\')"\u003eaudit\u003c/button\u003e'+
+        '\u003cbutton class="st" onclick="tokRotate(\\''+x.id+'\\')"\u003erotate\u003c/button\u003e'+
+        '\u003cbutton class="st" onclick="tokRevoke(\\''+x.id+'\\')"\u003erevoke\u003c/button\u003e')+
+        '\u003c/td\u003e\u003c/tr\u003e';
+    }).join('');
+  }catch(e){ console.error('tokens:', e); }
+}
+async function tokCreate(){
+  const name = document.getElementById('tok-name').value.trim();
+  const ttl = document.getElementById('tok-ttl').value;
+  let scopes = tokSelected();
+  if(!name){ alert('имя токена обязательно'); return; }
+  if(!scopes.length) scopes = ['read:crossings'];  // дефолт — read-only
+  const danger = scopes.filter(s=>s==='write:config'||s==='control:actuator');
+  if(danger.length && !confirm('Токен получит публичные права: '+danger.join(', ')+'\\n\\nПродолжить?')) return;
+  try{
+    const r = await fetch('/api/tokens', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name, scopes, ttl})});
+    const j = await r.json();
+    if(!r.ok){ alert('Ошибка: '+(j.detail||r.status)); return; }
+    tokShowOnetime(j.token, j.note||'');
+    document.getElementById('tok-name').value = '';
+    renderTokens();
+  }catch(e){ alert('Ошибка: '+e); }
+}
+async function tokRotate(id){
+  if(!confirm('Rotate «'+id+'»: старый токен умрёт сразу, новое значение покажется один раз. Продолжить?')) return;
+  tokHideOnetime();
+  try{
+    const r = await fetch('/api/tokens/'+id+'/rotate', {method:'POST'});
+    const j = await r.json();
+    if(!r.ok){ alert('Ошибка: '+(j.detail||r.status)); return; }
+    tokShowOnetime(j.token, 'Ротация: '+id+' → '+j.id);
+    renderTokens();
+  }catch(e){ alert('Ошибка: '+e); }
+}
+async function tokRevoke(id){
+  if(!confirm('Отозвать токен «'+id+'» мгновенно?')) return;
+  try{
+    const r = await fetch('/api/tokens/'+id+'/revoke', {method:'POST'});
+    const j = await r.json();
+    if(!r.ok){ alert('Ошибка: '+(j.detail||r.status)); return; }
+    renderTokens();
+  }catch(e){ alert('Ошибка: '+e); }
+}
+async function tokAudit(id){
+  try{
+    const r = await fetch('/api/tokens/'+id+'/audit'); const j = await r.json();
+    const el = document.getElementById('tok-audit');
+    if(!el) return;
+    el.style.display = 'block';
+    el.innerHTML = '\u003cb\u003eaudit: '+_esc3(id)+' (последние 200)\u003c/b\u003e\\\n' +
+      (j.calls||[]).map(c=>
+        _esc3((c.ts||'')+' '+c.method+' '+c.path+' ip='+(c.ip||'')+' scope='+(c.scope||'')+' → '+c.status)).join('\\n') || '(пусто)';
+  }catch(e){ alert('Ошибка: '+e); }
 }
 function _credChanges(){
   const out = [];
@@ -2046,6 +2211,10 @@ def _fmt_dur(s: float) -> str:
 def make_app(app: AppState) -> FastAPI:
     api = FastAPI(title="KPP control")
     api.state.app = app
+
+    # фАЗА 7.3: публичный REST /v1 (токены; UI остаётся на Basic)
+    from .api_v1 import make_v1_routes
+    make_v1_routes(api, app)
 
     @api.get("/", response_class=HTMLResponse,
              dependencies=[Depends(_check_auth)])
@@ -2392,6 +2561,66 @@ def make_app(app: AppState) -> FastAPI:
         from .drivers import manifest as _drv_manifest
         return {"drivers": _drv_manifest(),
                 "plugins": list(getattr(app, "plugin_status", []))}
+
+    # ------------------------------------------- API-токены (7.3, UI Basic)
+    @api.get("/api/tokens", dependencies=[Depends(_check_auth)])
+    def tokens_list():
+        st = app.tokens
+        if st is None:
+            raise HTTPException(503, "токены: хранилище не настроено")
+        return {"tokens": st.list(),
+                "scopes": ["read:crossings", "read:analytics",
+                           "read:vehicles", "read:db", "write:config",
+                           "control:actuator", "admin"]}
+
+    @api.post("/api/tokens", dependencies=[Depends(_check_auth)])
+    def tokens_create(req: TokCreateReq):
+        from .tokens import TokenError as _TE
+        if app.tokens is None:
+            raise HTTPException(503, "токены: хранилище не настроено")
+        try:
+            res = app.tokens.create(req.name, req.scopes, req.ttl)
+        except _TE as e:
+            raise HTTPException(422, str(e))
+        app.repo.add_event("token_created", actor="ui",
+                           detail=f"токен {res['id']} "
+                                  f"scopes={','.join(res['scopes'])}")
+        return res   # one-time show: значение ТОЛЬКО в этом ответе
+
+    @api.post("/api/tokens/{token_id}/revoke",
+              dependencies=[Depends(_check_auth)])
+    def tokens_revoke(token_id: str):
+        if app.tokens is None:
+            raise HTTPException(503, "токены: хранилище не настроено")
+        if not app.tokens.revoke(token_id):
+            raise HTTPException(404, f"токен {token_id} не найден или уже отозван")
+        app.repo.add_event("token_revoked", actor="ui",
+                           detail=f"токен {token_id} отозван")
+        return {"ok": True}
+
+    @api.post("/api/tokens/{token_id}/rotate",
+              dependencies=[Depends(_check_auth)])
+    def tokens_rotate(token_id: str):
+        from .tokens import TokenError as _TE
+        if app.tokens is None:
+            raise HTTPException(503, "токены: хранилище не настроено")
+        try:
+            res = app.tokens.rotate(token_id)
+        except _TE as e:
+            raise HTTPException(422, str(e))
+        app.repo.add_event("token_rotated", actor="ui",
+                           detail=f"{token_id} → {res['id']}")
+        return res   # one-time show нового значения
+
+    @api.get("/api/tokens/{token_id}/audit",
+             dependencies=[Depends(_check_auth)])
+    def tokens_audit(token_id: str, limit: int = 200):
+        if app.tokens is None:
+            raise HTTPException(503, "токены: хранилище не настроено")
+        if app.tokens.get(token_id) is None:
+            raise HTTPException(404, f"токен {token_id} не найден")
+        return {"token": token_id,
+                "calls": app.tokens.audit(token_id, limit=limit)}
 
     @api.get("/api/di", dependencies=[Depends(_check_auth)])
     def di_now():
