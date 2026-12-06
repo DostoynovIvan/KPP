@@ -1,0 +1,9 @@
+{
+  "kind": "rs485-relay",
+  "name": "Пример: RS-485 реле (сухой контакт, импульс)",
+  "version": "1.0",
+  "module": "plugin.py",
+  "driver": true,
+  "deps": ["pyserial"],
+  "python": ">=3.10"
+}
