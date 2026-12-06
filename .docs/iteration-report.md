@@ -399,3 +399,67 @@ read_di/onvif; встроенные + плагины; ошибки изолир�
   или выдать отдельный admin-токен.
 - Master-key/Fernet из design §4.1 — НЕ введён (решение задачи: SHA-256
   без vault, vault — отдельная подзадача 7.x).
+
+## ФАЗА 7.4 — время пребывания (dwell) + overstay (06.12.2026)
+
+План §8 7.4 + design §6. Что было: pairing entry/exit по номеру уже
+работал (KPP_VISITS open/closed, stray_after/orphan_exit для exit без
+entry), m5_stays (медиана/среднее/макс/occupancy) в аналитике и «Последние
+пребывания» в UI, /v1/analytics/dwell (7.3) отдавал m5. Добавлено:
+
+### Что добавлено
+- **Pairing-политики**: повторный entry без exit — `dwell.policy`
+  (config v3, hot): `last` — старое visit → status='orphan' (репо
+  abandon_open_visit, InMemory+Firebird; схема НЕ менялась — только
+  STATUS), новый visit; `ignore` — новый visit не создаётся,
+  проезд записан, событие repeat_entry_ignored. Exit без entry —
+  статус-кво (stray_after/orphan_exit, visit не создаётся). Ревизиты —
+  новые строки (без изменений).
+- **Overstay**: `dwell.overstay_minutes` (hot, дефолт 480, 0=выкл) —
+  в engine.tick(): in-progress visit дольше порога → событие kind=
+  overstay в KPP_EVENTS (plate, cp, минуты; вошло в INCIDENT_KINDS →
+  вкладка «Инциденты»/m7/отчёты). Одно событие на visit — идемпотентно
+  через KPP_EVENTS (detail содержит visit#id, переживает рестарт).
+  Хук on_overstay(visit, minutes) — задел на webhook-out 7.6 (ошибка
+  хука не роняет движок).
+- **Агрегаты**: analytics.dwell() → m5_dwell в /api/analytics: on_site
+  (who/since/dur), closed/mean/max, per-vehicle (визиты/сумма/среднее/
+  максимум/водитель), per-day (среднее+кол-во), top-10 по времени,
+  список визитов (вкл. in-progress и orphan). /v1/analytics/dwell —
+  m5_dwell + m5_stays (read:analytics).
+- **UI**: Аналитика → карточка «Пребывание (KPP_VISITS)»: сейчас на
+  территории (машины+время), среднее за день (последний день с
+  визитами), визитов закрыто (среднее/макс/брак) + Топ-10 + таблица
+  визитов с фильтром по машине. Настройки → секция «Пребывание»
+  (overstay_minutes + policy, human-подписи, hot).
+- **Отчёты** (экспорт Аналитики): xlsx — листы «Визиты» (визиты вкл.
+  in-progress) и «По машинам (время)»; csv — разделы «# Пребывание:
+  визиты/по машинам»; docx/pdf — те же таблицы. (reports.py legacy —
+  не в UI-контуре, не тронут.)
+- Config v2/v3: dwell-секция (валидация: int 0..100000, policy
+  last|ignore), миграция v2→v3 детерминированно, classify_restart —
+  hot (engine.set_dwell в on_config_reload).
+
+### Приёмка 7.4
+- `scripts/test_product.py --full` — **GREEN**: A+B 257 (unit:
+  tests/test_dwell.py — 13: pairing-политики last/ignore, exit без
+  entry, ревизиты, overstay (один раз/порог 0/hot/хук/идемпотентность
+  через «рестарт»), агрегаты точные, фильтр, orphan, config), C e2e
+  60 (tests/e2e/test_dwell.py — 2: pairing через живой движок +
+  m5_dwell точные + UI-секция + фильтр + экспорт xlsx/csv; overstay на
+  живом тике ровно одно событие + «Инциденты» UI + /v1/analytics/
+  dwell токен + 403 scope), D lpr 8, E feed 1
+  (tests/report-2026-12-06_183928.txt).
+- node --check — OK. Скрин: .docs/shots/analytics_dwell.png.
+- Live не тронут; Firebird-схема не тронута (STATUS уже был в
+  KPP_VISITS; NOTE-колонки нет — заметка в KPP_EVENTS detail);
+  anpr не тронут.
+
+### Риски/ограничения
+- Orphan-визиты не закрываются временем: машина «ушла» без датчика
+  «после» — visit остаётся open до нового entry того же номера или
+  ручного закрытия (кнопки нет — позже вместе с webhook-уведомлениями
+  7.6 можно добавить «закрыть вручную» в секцию пребывания).
+- Overstay проверяется тиком (2 с) — событие с задержкой ≤2 с (норма
+  для порогов в часах).
+- Per-token лимиты и webhook-out — 7.6; vault — отдельная подзадача.
