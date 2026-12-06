@@ -32,7 +32,13 @@
    "max_open_s": 120,
    "dedupe_s": 2,
    "capture_ttl_s": 30,
-   "auto_open": false
+   "auto_open": false,
+   "open_on": "plate",
+   "stray_after": "alarm",
+   "second_before": "ignore",
+   "exit_without_entry": "alarm",
+   "entry_no_plate": "log",
+   "cooldown_s": 5
   },
   "exit": {
    "kind": "exit",
@@ -43,7 +49,13 @@
    "max_open_s": 120,
    "dedupe_s": 2,
    "capture_ttl_s": 30,
-   "auto_open": false
+   "auto_open": false,
+   "open_on": "plate",
+   "stray_after": "alarm",
+   "second_before": "ignore",
+   "exit_without_entry": "alarm",
+   "entry_no_plate": "log",
+   "cooldown_s": 5
   }
  },
  "cameras": {
@@ -103,5 +115,6 @@
   "port": 8780,
   "user": "kpp",
   "pass": "CHANGE_ME_MIN_8"
- }
+ },
+ "di_poll": false
 }

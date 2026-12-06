@@ -40,6 +40,7 @@ class ShadowMonitor:
                  max_snaps_day: int = 800,
                  lpr_scale: float = 1.0,
                  car_session_gap_s: float = 60.0,
+                 crossings_source: str = "shadow",
                  clock=time.time, log=print):
         self.cams = cams
         self.log_dir = log_dir
@@ -51,6 +52,8 @@ class ShadowMonitor:
         self.max_snaps_day = max_snaps_day
         self.lpr_scale = lpr_scale
         self.car_session_gap_s = car_session_gap_s
+        # фаза 4: кто пишет KPP_CROSSINGS (shadow | di | both, hot-атрибут)
+        self.crossings_source = crossings_source
         self.clock = clock
         self.log = log
         self.dev = ModbusDevice(mb_host, mb_port, unit=mb_unit)
@@ -187,6 +190,10 @@ class ShadowMonitor:
             self._event("motion_lpr", cp=name, plate=plate, conf=conf,
                         di=list(di_now) if di_now else None,
                         source="camera-motion", frame=path)
+            # фаза 4: при crossings_source=di shadow НЕ дублирует KPP_CROSSINGS
+            # (строки пишет DI-контур) — только audit-событие выше
+            if self.crossings_source not in ("shadow", "both"):
+                return
             if not cands or self.repo is None:
                 self.log(f"shadow: motion {name} plate={plate} conf={conf}")
                 return
@@ -241,6 +248,8 @@ class ShadowMonitor:
         self.max_snaps_day = int(sh.get("max_snaps_day", self.max_snaps_day))
         self.lpr_scale = float(sh.get("lpr_scale", self.lpr_scale))
         self.car_session_gap_s = float(sh.get("car_session_gap_s", self.car_session_gap_s))
+        if sh.get("crossings_source") in ("shadow", "di", "both"):
+            self.crossings_source = sh["crossings_source"]
 
     # ------------------------------------------------------------------ run
     def run(self):

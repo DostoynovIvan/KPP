@@ -65,7 +65,8 @@ def main():
     mon = ShadowMonitor(mb["host"], mb.get("port", 502),
                         mb.get("unit", 3), cams, log_dir, repo=repo,
                         poll_s=sh.get("poll_s", 1.0),
-                        max_snaps_day=sh.get("max_snaps_day", 800))
+                        max_snaps_day=sh.get("max_snaps_day", 800),
+                        crossings_source=sh.get("crossings_source", "shadow"))
 
     # hot-reload shadow.* (config v2, design §2): mtime 10 c -> validate -> reload
     logging.getLogger("kpp.shadow").info("shadow: hot-reload включён")

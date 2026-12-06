@@ -46,7 +46,13 @@ def _build_cfgs(config: dict, auto_open_global: bool):
             close_relay=c["close_relay"], di_before=c["di_before"],
             di_after=c["di_after"], max_open_s=c.get("max_open_s", 120.0),
             dedupe_s=c.get("dedupe_s", 2.0), capture_ttl_s=c.get("capture_ttl_s", 30.0),
-            auto_open=bool(c.get("auto_open", auto_open_global)))
+            auto_open=bool(c.get("auto_open", auto_open_global)),
+            open_on=c.get("open_on", "plate"),
+            stray_after=c.get("stray_after", "alarm"),
+            second_before=c.get("second_before", "ignore"),
+            exit_without_entry=c.get("exit_without_entry", "alarm"),
+            entry_no_plate=c.get("entry_no_plate", "log"),
+            cooldown_s=float(c.get("cooldown_s", 5.0)))
     return cfgs
 
 
@@ -106,7 +112,9 @@ def build(config: dict, cfg_path: str | None = None):
                            plate=act.plate, detail=act.reason)
 
     engine = EventEngine(repo=repo, cfgs=cfgs, auto_open=auto_open,
-                         on_action=_on_action)
+                         on_action=_on_action,
+                         crossings_source=config.get("shadow", {}).get(
+                             "crossings_source", "shadow"))
 
     # --- камеры (dev_cams=true — mock-камеры без сети)
     use_mock = bool(config.get("dev_cams", False))
@@ -138,14 +146,16 @@ def build(config: dict, cfg_path: str | None = None):
         di_device = ModbusDevice(host=mb["host"], port=mb.get("port", 502),
                                  unit=mb.get("unit", 1))
 
-    # --- DI-поллер (фаза 2: живой Modbus .58; включается явным di_poll=true
-    #     после монтажа датчиков; shadow-монитор отдельно логирует DI)
+    # --- DI-поллер (фаза 4: DI0–3 из config, hot-reload мапы, count ≤ 4)
+    dip = None
     if mb.get("enabled") and mb.get("poll_s") and not use_mock and config.get("di_poll", False):
         from .modbus import ModbusDevice
         dev = ModbusDevice(host=mb["host"], port=mb.get("port", 502),
                            unit=mb.get("unit", 1))
         dip = DIPoller(dev, cfgs, engine, mb.get("poll_s", 1.0))
         threading.Thread(target=dip.run, daemon=True).start()
+    else:
+        dip = None
 
     # --- watchdog-тикер
     def _tick():
@@ -166,12 +176,19 @@ def build(config: dict, cfg_path: str | None = None):
                             di_count=mb.get("di_count", 4),
                             media_dirs=media_dirs,
                             cfg_path=cfg_path, config=config))
+    app.di_poller = dip
     return app, ui, recognizer, repo
 
 
 class DIPoller:
-    """Edge-detection на DI контроллера (фаза 2). Read-only по Modbus;
-    команды — только через engine -> relay."""
+    """Edge-detection на DI контроллера (фаза 4). Read-only по Modbus (FC2);
+    команды — только через engine -> relay.
+
+    Мапа di→(cp, role) строится из config (checkpoints.*.di_before/di_after)
+    и перестраивается на hot-reload (rebuild()); count ≤ 4 — DI4–5 не читаем
+    (hands-off). Эддж 0→1 — срабатывание; 1→0 — состояние (DI_EVENTS)."""
+
+    MAX_DI = 4  # DI0–3 (DI4–5 — hands-off)
 
     def __init__(self, dev, cfgs: dict, engine, poll_s: float):
         self.dev = dev
@@ -180,29 +197,47 @@ class DIPoller:
         self.poll_s = poll_s
         self._last: dict[int, int] = {}
         self._log = logging.getLogger("kpp.di")
+        self.rebuild()
+
+    def rebuild(self):
+        """Пересчёт мапы di→(cp, role) и count из текущего config (hot)."""
+        mapping: list[tuple[int, str, str]] = []
+        for c in self.cfgs.values():
+            mapping.append((c.di_before, c.name, "before"))
+            mapping.append((c.di_after, c.name, "after"))
+        self._map = [(di, cp, role) for di, cp, role in mapping if di < self.MAX_DI]
+        addrs = [di for di, _cp, _r in self._map]
+        self._count = min((max(addrs) + 1) if addrs else self.MAX_DI, self.MAX_DI)
+        self._log.info("DI poller map rebuilt: %s count=%d",
+                       self._map, self._count)
+
+    def poll_once(self):
+        """Один цикл опроса (run() — цикл; тесты вызывают poll_once)."""
+        try:
+            bits = self.dev.read_bits(2, 0, self._count)  # discrete inputs
+            if bits:
+                for di, cp, role in self._map:
+                    val = bits[di] if di < len(bits) else 0
+                    prev = self._last.get(di, 0)
+                    if val and not prev:
+                        if role == "before":
+                            self.engine.di_before(cp)
+                        else:
+                            self.engine.di_after(cp)
+                    if val != prev:
+                        try:
+                            self.engine.repo.add_di_event(
+                                self.engine.clock(), di, val)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self._last[di] = val
+        except Exception as e:  # noqa: BLE001
+            self._log.warning("DI poll: %r", e)
 
     def run(self):
-        addrs = sorted({c.di_before for c in self.cfgs.values()}
-                       | {c.di_after for c in self.cfgs.values()})
-        count = max(addrs) + 1 if addrs else 4
-        self._log.info("DI poller start, count=%d", count)
+        self._log.info("DI poller start")
         while True:
-            try:
-                bits = self.dev.read_bits(2, 0, count)  # discrete inputs
-                if bits:
-                    for c in self.cfgs.values():
-                        for di, handler in ((c.di_before, "before"),
-                                            (c.di_after, "after")):
-                            val = bits[di] if di < len(bits) else 0
-                            prev = self._last.get(di, 0)
-                            if val and not prev:
-                                if handler == "before":
-                                    self.engine.di_before(c.name)
-                                else:
-                                    self.engine.di_after(c.name)
-                            self._last[di] = val
-            except Exception as e:  # noqa: BLE001
-                self._log.warning("DI poll: %r", e)
+            self.poll_once()
             time.sleep(self.poll_s)
 
 

@@ -33,6 +33,13 @@ class CPCfg:
     dedupe_s: float = 2.0
     capture_ttl_s: float = 30.0
     auto_open: bool = False    # config v2: per-checkpoint (design §2)
+    # --- фаза 4: логика проезда (design §3, data-driven)
+    open_on: str = "plate"          # plate | manual (manual — только оператор)
+    stray_after: str = "alarm"      # "after" при закрытом: alarm | log | ignore
+    second_before: str = "ignore"   # "before" при открытом: ignore | alarm
+    exit_without_entry: str = "alarm"  # выезд без въезда: alarm | log
+    entry_no_plate: str = "log"     # въезд без номера: log | alarm
+    cooldown_s: float = 5.0         # пауза на новые edges после open/close
 
 
 @dataclass
@@ -50,13 +57,18 @@ class EventEngine:
     def __init__(self, repo, cfgs: dict[str, CPCfg],
                  clock: Callable[[], float] = time.time,
                  auto_open: bool = False,
-                 on_action: Optional[Callable[[Action], None]] = None):
+                 on_action: Optional[Callable[[Action], None]] = None,
+                 crossings_source: str = "shadow"):
         self.repo = repo
         self.cfgs = cfgs
         self.clock = clock
         self.auto_open = auto_open      # глобальный (v1); v2 — per-cp в CPCfg
         self.on_action = on_action
         self.actions: list[Action] = []
+        # кто пишет KPP_CROSSINGS: shadow | di | both (design §3, hot)
+        self.crossings_source = crossings_source
+        # снапы capture для строк проезда DI-контуром (frame, plateimg)
+        self._capture_snaps: dict[str, tuple[str, str]] = {}
         self._st = {
             name: {
                 "state": "idle",
@@ -64,6 +76,7 @@ class EventEngine:
                 "last_after_ts": 0.0,
                 "open_ts": 0.0,
                 "capture_ts": 0.0,
+                "cooldown_until": 0.0,
                 "pending_plate": None,
                 "actor": None,
                 "last_captured": None,   # PlateResult | None (для UI-рамки)
@@ -91,6 +104,7 @@ class EventEngine:
         st = self._st[cp]
         st["state"] = "open"
         st["open_ts"] = now
+        st["cooldown_until"] = now + cfg.cooldown_s   # фаза 4: cooldown
         st["pending_plate"] = None  # сбрасываем старый, чтобы не переносить
         if plate:
             st["pending_plate"] = plate
@@ -101,7 +115,9 @@ class EventEngine:
                           reason=source, actor=source,
                           plate=st["pending_plate"] or ""))
 
-    def _close(self, cp: str, source: str, alarm: bool = False):
+    def _close(self, cp: str, source: str, alarm: bool = False,
+               now: Optional[float] = None):
+        now = self._now(now)
         cfg = self.cfgs[cp]
         st = self._st[cp]
         self._emit(Action("close", cp, relay=cfg.close_relay, on=True,
@@ -109,6 +125,7 @@ class EventEngine:
                           plate=st["pending_plate"] or ""))
         st["state"] = "idle"
         st["pending_plate"] = None
+        st["cooldown_until"] = now + cfg.cooldown_s   # фаза 4: cooldown
         if alarm:
             self._emit(Action("alarm", cp, reason=source))
 
@@ -121,9 +138,16 @@ class EventEngine:
         if now - st["last_before_ts"] < cfg.dedupe_s:
             return "deduped"
         st["last_before_ts"] = now
+        if now < st["cooldown_until"]:
+            self._log("cooldown", cp, detail="edge в cooldown-окне — игнор")
+            return "cooldown"
         if st["state"] == "open":
             # шлагбаум уже открыт — новое срабатывание не открывает повторно
-            self._log("second_before_while_open", cp, detail="датчик «перед» при открытом")
+            if cfg.second_before != "ignore":
+                self._log("second_before_while_open", cp,
+                          detail="датчик «перед» при открытом")
+            if cfg.second_before == "alarm":
+                self._emit(Action("alarm", cp, reason="second_before_while_open"))
             st["capture_ts"] = 0.0
             return "ignored_open"
         st["state"] = "capturing"
@@ -141,13 +165,21 @@ class EventEngine:
             return "deduped"
         st["last_after_ts"] = now
         if st["state"] != "open":
-            self._log("stray_after", cp, detail="датчик «после» при закрытом шлагбауме")
+            if now < st["cooldown_until"]:
+                self._log("cooldown", cp, detail="after в cooldown-окне — игнор")
+                return "cooldown"
+            if cfg.stray_after != "ignore":
+                self._log("stray_after", cp,
+                          detail="датчик «после» при закрытом шлагбауме")
+            if cfg.stray_after == "alarm":
+                self._emit(Action("alarm", cp, reason="stray_after"))
             return "stray"
         plate = st["pending_plate"] or ""
         actor = st["actor"] or "unknown"
         cap = st.get("last_captured")
         conf = cap.confidence if cap else 0.0
         rect = ",".join(str(int(x)) for x in cap.rect) if cap and cap.rect else ""
+        car = None
         if cfg.kind == "entry":
             car = self.repo.find_car(plate) if plate else None
             v = self.repo.open_visit(
@@ -159,6 +191,7 @@ class EventEngine:
             if plate:
                 v = self.repo.close_visit(plate, now, cp)
                 if v is not None:
+                    car = self.repo.find_car(plate)
                     self._log("passed_exit", cp, actor=actor, plate=plate,
                               detail=f"visit#{v.id} dur={v.duration_s:.0f}s")
                 else:
@@ -167,8 +200,32 @@ class EventEngine:
             else:
                 self._log("exit_no_plate", cp, actor=actor,
                           detail="проход на выезд без номера")
-        self._close(cp, source=f"passed:{cfg.kind}")
+        # in_db/driver для строки проезда — по номеру (и при orphan)
+        if plate and car is None:
+            car = self.repo.find_car(plate)
+        self._close(cp, source=f"passed:{cfg.kind}", now=now)
+        # фаза 4: запись KPP_CROSSINGS DI-контуром (source=di:<cp>) —
+        # только когда crossings_source в (di, both); shadow — статус-кво
+        if self.crossings_source in ("di", "both"):
+            frame, plateimg = self._capture_snaps.pop(cp, ("", ""))
+            try:
+                self.repo.add_crossing({
+                    "ts": now, "cp": cp, "plate": plate,
+                    "conf": conf, "in_db": car is not None,
+                    "driver": (car.driver if car else ""),
+                    "di": [cfg.di_before, cfg.di_after],
+                    "source": f"di:{cp}",
+                    "frame": frame, "plateimg": plateimg,
+                })
+            except Exception:  # noqa: BLE001 — запись не роняет движок
+                self._log("crossing_save_fail", cp, plate=plate,
+                          detail="ошибка записи KPP_CROSSINGS")
         return "passed"
+
+    def set_capture_snaps(self, cp: str, frame: str = "",
+                          plateimg: str = ""):
+        """Снап capture для строки проезда DI-контуром (фаза 4)."""
+        self._capture_snaps[cp] = (frame, plateimg)
 
     # ------------------------------------------------------------------ plates
     def plate_result(self, cp: str, res: Optional[PlateResult],
@@ -185,10 +242,12 @@ class EventEngine:
             st["state"] = "idle"
             st["capture_ts"] = 0.0
             self._log("no_plate", cp, detail="датчик сработал, номер не прочитан")
+            if cfg.entry_no_plate == "alarm":
+                self._emit(Action("alarm", cp, reason="entry_no_plate"))
             return "no_plate"
         st["last_captured"] = res
         st["last_plate_ts"] = now
-        if not (self.auto_open or cfg.auto_open):
+        if cfg.open_on == "manual" or not (self.auto_open or cfg.auto_open):
             # ручной режим: номер записан для UI, решение за оператором
             self._log("captured", cp, plate=res.plate,
                       detail=f"{res.country} conf={res.confidence:.2f} (ручной режим)")
@@ -217,6 +276,9 @@ class EventEngine:
                 return "auto_opened"
             self._log("exit_without_entry", cp, plate=res.plate,
                       detail="выезд без заезда — НЕ открываем автоматически")
+            if cfg.exit_without_entry == "alarm":
+                self._emit(Action("alarm", cp, reason="exit_without_entry",
+                                  plate=res.plate))
             st["state"] = "idle"
             st["capture_ts"] = 0.0
             return "exit_without_entry"
@@ -270,7 +332,8 @@ class EventEngine:
 
     # ------------------------------------------------------------------ hot reload
     def reload_cfgs(self, new_cfgs: dict[str, CPCfg],
-                    auto_open: Optional[bool] = None):
+                    auto_open: Optional[bool] = None,
+                    crossings_source: Optional[str] = None):
         """Атомарная замена CPCfg-ов (config v2 hot-apply, design §2).
 
         Состояние чекпоинтов (_st) сохраняется: у новых cp — init, у
@@ -286,7 +349,8 @@ class EventEngine:
             if name not in self._st:
                 self._st[name] = {
                     "state": "idle", "last_before_ts": 0.0, "last_after_ts": 0.0,
-                    "open_ts": 0.0, "capture_ts": 0.0, "pending_plate": None,
+                    "open_ts": 0.0, "capture_ts": 0.0, "cooldown_until": 0.0,
+                    "pending_plate": None,
                     "actor": None, "last_captured": None, "last_plate_ts": 0.0,
                 }
         # in-place замена: DIPoller и другие держат ссылку на dict
@@ -294,6 +358,8 @@ class EventEngine:
         self.cfgs.update(new_cfgs)
         if auto_open is not None:
             self.auto_open = auto_open
+        if crossings_source is not None:
+            self.crossings_source = crossings_source
 
     # ------------------------------------------------------------------ status
     def status(self, now: Optional[float] = None) -> dict:

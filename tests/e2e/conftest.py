@@ -60,11 +60,21 @@ def dev_config(port: int) -> dict:
 
 @pytest.fixture(scope="session")
 def kpp_server():
+    import tempfile
+
     from kpp.main import build
     import uvicorn
 
     port = _free_port()
-    app, _ui, _rec, _repo = build(dev_config(port))
+    cfg = dev_config(port)
+    # config на диске (0600, tmp) — /api/config POST работает как в live
+    cfg_dir = tempfile.mkdtemp(prefix="kpp-e2e-")
+    cfg_path = os.path.join(cfg_dir, "config.json")
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        import json as _json
+        _json.dump(cfg, f, indent=1)
+    os.chmod(cfg_path, 0o600)
+    app, _ui, _rec, _repo = build(cfg, cfg_path=cfg_path)
     cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(cfg)
     th = threading.Thread(target=server.run, daemon=True)

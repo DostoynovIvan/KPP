@@ -32,7 +32,10 @@ RESTART_ANPR_WEB = "anpr-web.service (заказчик: .env + рестарт)"
 RESTART_ANPR_FEED = "anpr-feed.service (сервис)"
 RESTART_KPP = "kpp.service"
 RESTART_KPP_SHADOW = "kpp.service + kpp-shadow.service"
-HOT_CP_KEYS = {"dedupe_s", "capture_ttl_s", "max_open_s", "auto_open"}
+HOT_CP_KEYS = {"dedupe_s", "capture_ttl_s", "max_open_s", "auto_open",
+               # фаза 4: логика проезда — hot (engine.reload_cfgs)
+               "open_on", "stray_after", "second_before",
+               "exit_without_entry", "entry_no_plate", "cooldown_s"}
 
 
 def classify_restart(old: dict, new: dict) -> list[str]:
@@ -81,6 +84,7 @@ class AppState:
         self._cfg = json.loads(json.dumps(config or {}))
         self._cfg_lock = threading.Lock()
         self.watcher = None            # ConfigWatcher (ставит main.py)
+        self.di_poller = None          # DIPoller (ставит main.py; hot-rebuild)
         self.restart_token = uuid.uuid4().hex
         self.last_save = None          # {ts, actor, paths}
 
@@ -110,11 +114,27 @@ class AppState:
                 di_after=c["di_after"], max_open_s=c.get("max_open_s", 120.0),
                 dedupe_s=c.get("dedupe_s", 2.0),
                 capture_ttl_s=c.get("capture_ttl_s", 30.0),
-                auto_open=bool(c.get("auto_open", auto_global)))
+                auto_open=bool(c.get("auto_open", auto_global)),
+                open_on=c.get("open_on", "plate"),
+                stray_after=c.get("stray_after", "alarm"),
+                second_before=c.get("second_before", "ignore"),
+                exit_without_entry=c.get("exit_without_entry", "alarm"),
+                entry_no_plate=c.get("entry_no_plate", "log"),
+                cooldown_s=float(c.get("cooldown_s", 5.0)))
+        sh = cfg.get("shadow", {})
+        csrc = sh.get("crossings_source", "shadow") if isinstance(sh, dict) else "shadow"
         if new_cfgs:
             self.engine.reload_cfgs(new_cfgs,
                                     auto_open=auto_global if "auto_open" in cfg
+                                    else None,
+                                    crossings_source=csrc if "shadow" in cfg
                                     else None)
+        # DIPoller: мапа di→(cp,role) из нового config (hot, без рестарта)
+        if self.di_poller is not None:
+            try:
+                self.di_poller.rebuild()
+            except Exception:  # noqa: BLE001
+                pass
         # UI-креды (hot; при смене — новая сессия авторизации)
         if isinstance(ui, dict):
             if ui.get("user"):
@@ -430,10 +450,10 @@ HTML = """<!doctype html>
  <div id="di-status" style="color:#8fa1b8;font-size:12px;margin-bottom:10px">…</div>
  <table id="di-table">
   <tr><th>Лампочка</th><th>Вход</th><th>Назначение</th><th>Состояние</th></tr>
-  <tr class="di-row"><td><span id="di-lamp-0" class="lamp lamp-off"></span></td><td>DI0</td><td>въезд · датчик 1</td><td id="di-lbl-0" class="lamp-txt bad">…</td></tr>
-  <tr class="di-row"><td><span id="di-lamp-1" class="lamp lamp-off"></span></td><td>DI1</td><td>въезд · датчик 2</td><td id="di-lbl-1" class="lamp-txt bad">…</td></tr>
-  <tr class="di-row"><td><span id="di-lamp-2" class="lamp lamp-off"></span></td><td>DI2</td><td>выезд · датчик 1</td><td id="di-lbl-2" class="lamp-txt bad">…</td></tr>
-  <tr class="di-row"><td><span id="di-lamp-3" class="lamp lamp-off"></span></td><td>DI3</td><td>выезд · датчик 2</td><td id="di-lbl-3" class="lamp-txt bad">…</td></tr>
+  <tr class="di-row"><td><span id="di-lamp-0" class="lamp lamp-off"></span></td><td>DI0</td><td id="di-role-0">…</td><td id="di-lbl-0" class="lamp-txt bad">…</td></tr>
+  <tr class="di-row"><td><span id="di-lamp-1" class="lamp lamp-off"></span></td><td>DI1</td><td id="di-role-1">…</td><td id="di-lbl-1" class="lamp-txt bad">…</td></tr>
+  <tr class="di-row"><td><span id="di-lamp-2" class="lamp lamp-off"></span></td><td>DI2</td><td id="di-role-2">…</td><td id="di-lbl-2" class="lamp-txt bad">…</td></tr>
+  <tr class="di-row"><td><span id="di-lamp-3" class="lamp lamp-off"></span></td><td>DI3</td><td id="di-role-3">…</td><td id="di-lbl-3" class="lamp-txt bad">…</td></tr>
  </table>
 </div>
 <div class="card" style="margin-top:14px">
@@ -501,6 +521,11 @@ HTML = """<!doctype html>
    <span>max_snaps_day</span><input type="number" data-path="shadow.max_snaps_day" style="width:80px">
    <span>snap_width</span><input type="number" data-path="shadow.snap_width" style="width:80px">
    <span>lpr_scale</span><input type="number" step="0.1" data-path="shadow.lpr_scale" style="width:70px">
+  </div>
+  <div class="btns">
+   <span>crossings_source (кто пишет KPP_CROSSINGS)</span>
+   <select data-path="shadow.crossings_source"><option value="shadow">shadow (статус-кво)</option><option value="di">di (DI-контур, LIVE)</option><option value="both">both (сверка)</option></select>
+   <label title="DI-контур kpp (edge → engine); LIVE-перевод — только после чек-листа PLAN.md §4"><input type="checkbox" data-path="di_poll"> di_poll (DI-контур)</label>
   </div>
  </div>
  <div class="card">
@@ -685,12 +710,16 @@ async function loadDi(){
     for (let i=0;i<4;i++){
       const el = document.getElementById('di-lamp-'+i);
       const lbl = document.getElementById('di-lbl-'+i);
+      const roleEl = document.getElementById('di-role-'+i);
       const on = j.ok && j.bits && j.bits[i];
       el.className = 'lamp ' + (on ? 'lamp-on' : 'lamp-off');
       if (j.ok){
         lbl.textContent = on ? 'замкнуто' : 'разомкнуто';
         lbl.className = 'lamp-txt ' + (on ? 'ok' : 'bad');
       } else { lbl.textContent = 'нет ответа'; lbl.className = 'lamp-txt bad'; }
+      const role = (j.roles||{})[String(i)];
+      if (role) roleEl.textContent = role.cp + ' · ' + role.role;
+      else roleEl.textContent = 'не назначен';
     }
     const st = document.getElementById('di-status');
     st.textContent = j.ok ? ('опрос OK · ' + new Date().toLocaleTimeString('ru')) : 'нет ответа от контроллера .58';
@@ -765,7 +794,7 @@ function renderCfg(cfg){
     updateOsdPrev(name);
   }
   const tb = document.getElementById('cfg-di-table');
-  tb.innerHTML = '<tr><th>Чекпоинт</th><th>kind</th><th>R open</th><th>R close</th><th>DI перед</th><th>DI после</th><th>max_open_s</th><th>dedupe_s</th><th>capture_ttl_s</th><th>auto_open</th></tr>';
+  tb.innerHTML = '<tr><th>Чекпоинт</th><th>kind</th><th>R open</th><th>R close</th><th>DI перед</th><th>DI после</th><th>max_open_s</th><th>dedupe_s</th><th>capture_ttl_s</th><th>cooldown_s</th><th>auto_open</th><th>open_on</th><th>stray_after</th><th>second_before</th><th>exit без въезда</th><th>въезд без №</th></tr>';
   for(const [name, c] of Object.entries(cfg.checkpoints||{})){
     const sel = (path, cur, opts) => { let h='<select data-path="'+path+'">';
       for(const o of opts) h+='<option'+(String(o)===String(cur)?' selected':'')+'>'+o+'</option>';
@@ -773,14 +802,20 @@ function renderCfg(cfg){
     const tr = document.createElement('tr');
     tr.innerHTML = '<td><b>'+name+'</b></td>'+
       sel('checkpoints.'+name+'.kind', c.kind, ['entry','exit'])+
-      sel('checkpoints.'+name+'.open_relay', c.open_relay, [0,1,2,3])+
-      sel('checkpoints.'+name+'.close_relay', c.close_relay, [0,1,2,3])+
-      sel('checkpoints.'+name+'.di_before', c.di_before, [0,1,2,3])+
-      sel('checkpoints.'+name+'.di_after', c.di_after, [0,1,2,3])+
+      sel('checkpoints.'+name+'.open_relay', c.open_relay, [0,1,2,3])+ 
+      sel('checkpoints.'+name+'.close_relay', c.close_relay, [0,1,2,3])+ 
+      sel('checkpoints.'+name+'.di_before', c.di_before, [0,1,2,3])+ 
+      sel('checkpoints.'+name+'.di_after', c.di_after, [0,1,2,3])+ 
       '<td><input type="number" data-path="checkpoints.'+name+'.max_open_s" value="'+(c.max_open_s??120)+'" style="width:76px"></td>'+
       '<td><input type="number" data-path="checkpoints.'+name+'.dedupe_s" value="'+(c.dedupe_s??2)+'" style="width:66px"></td>'+
       '<td><input type="number" data-path="checkpoints.'+name+'.capture_ttl_s" value="'+(c.capture_ttl_s??30)+'" style="width:66px"></td>'+
-      '<td><label><input type="checkbox" data-path="checkpoints.'+name+'.auto_open"> auto</label></td>';
+      '<td><input type="number" data-path="checkpoints.'+name+'.cooldown_s" value="'+(c.cooldown_s??5)+'" style="width:66px" title="пауза на новые edges после open/close"></td>'+
+      '<td><label><input type="checkbox" data-path="checkpoints.'+name+'.auto_open"> auto</label></td>'+
+      sel('checkpoints.'+name+'.open_on', c.open_on??'plate', ['plate','manual'])+
+      sel('checkpoints.'+name+'.stray_after', c.stray_after??'alarm', ['alarm','log','ignore'])+
+      sel('checkpoints.'+name+'.second_before', c.second_before??'ignore', ['ignore','alarm'])+
+      sel('checkpoints.'+name+'.exit_without_entry', c.exit_without_entry??'alarm', ['alarm','log'])+
+      sel('checkpoints.'+name+'.entry_no_plate', c.entry_no_plate??'log', ['log','alarm']);
     tb.appendChild(tr);
   }
   const fc = document.getElementById('cfg-formats'); fc.innerHTML='';
@@ -1020,7 +1055,8 @@ def make_app(app: AppState) -> FastAPI:
 
     @api.get("/api/di", dependencies=[Depends(_check_auth)])
     def di_now():
-        """Текущее состояние DI0-3 (живой read-only FC2 с .58)."""
+        """Текущее состояние DI0-3 (живой read-only FC2 с .58) + назначение
+        из config (фаза 4): di → (cp, role)."""
         bits = [0, 0, 0, 0]
         ok = False
         if app.di_device is not None:
@@ -1030,9 +1066,13 @@ def make_app(app: AppState) -> FastAPI:
                     ok = True
                     for i in range(app.di_count):
                         bits[i] = raw[i] if i < len(raw) else 0
-            except Exception as e:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 bits = [0, 0, 0, 0]
-        return {"ok": ok, "bits": bits}
+        roles = {}
+        for name, c in app.engine.cfgs.items():
+            roles[str(c.di_before)] = {"cp": name, "role": "перед"}
+            roles[str(c.di_after)] = {"cp": name, "role": "после"}
+        return {"ok": ok, "bits": bits, "roles": roles}
 
     @api.get("/api/di/history", dependencies=[Depends(_check_auth)])
     def di_history(limit: int = 300):
@@ -1047,6 +1087,7 @@ def make_app(app: AppState) -> FastAPI:
         return {
             "dry_run": app.dry_run,
             "auto_open": app.engine.auto_open,
+            "crossings_source": app.engine.crossings_source,
             "checkpoints": app.engine.status(),
         }
 

@@ -144,11 +144,22 @@ def _validate_checkpoints(errors, cps):
         _check_range(errors, p, c, "max_open_s", 1, 86400)
         _check_range(errors, p, c, "dedupe_s", 0, 86400, lo_excl=True)
         _check_range(errors, p, c, "capture_ttl_s", 0, 86400, lo_excl=True)
+        _check_range(errors, p, c, "cooldown_s", 0, 3600)
         mo, ds = c.get("max_open_s"), c.get("dedupe_s")
         if _is_num(mo) and _is_num(ds) and not (0 < ds < mo):
             _err(errors, p, "0 < dedupe_s < max_open_s")
         if "auto_open" in c and not isinstance(c["auto_open"], bool):
             _err(errors, f"{p}.auto_open", "bool")
+        # фаза 4: enum-поведения логики проезда (design §3)
+        for key, allowed in (
+                ("open_on", ("plate", "manual")),
+                ("stray_after", ("alarm", "log", "ignore")),
+                ("second_before", ("ignore", "alarm")),
+                ("exit_without_entry", ("alarm", "log")),
+                ("entry_no_plate", ("log", "alarm"))):
+            v = c.get(key)
+            if v is not None and v not in allowed:
+                _err(errors, f"{p}.{key}", " | ".join(allowed))
 
 
 def validate_config(cfg: dict) -> tuple[bool, list[str]]:
@@ -163,6 +174,8 @@ def validate_config(cfg: dict) -> tuple[bool, list[str]]:
         _err(errors, "dry_run", "bool")
     if "dev_cams" in cfg and not isinstance(cfg["dev_cams"], bool):
         _err(errors, "dev_cams", "bool")
+    if "di_poll" in cfg and not isinstance(cfg["di_poll"], bool):
+        _err(errors, "di_poll", "bool (включение DI-контуром)")
 
     # --- repo
     repo = cfg.get("repo", {})

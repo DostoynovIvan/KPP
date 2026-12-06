@@ -74,6 +74,7 @@ def test_stray_after():
 def test_second_before_while_open():
     clock, repo, engine, _, _ = make_env()
     engine.manual_open("entry", "ui")
+    clock.advance(10)  # cooldown_s (5) истёк
     assert engine.di_before("entry") == "ignored_open"
 
 
