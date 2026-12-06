@@ -518,3 +518,83 @@ Design §4 «Креды/секреты» (из плана 7.1d; задача —
   config.json + secrets.db + .vault.key, бэкап — пара файлов.
 - Live-сервисы не тронуты; anpr не тронут; секреты live-камер в
   тесты/коммиты не копировались (e2e — фиктивные).
+
+## ФАЗА 7.5 — LPR-таб с обучением (06.12.2026)
+
+Design §7 + .docs/research-lpr-models.md.
+
+### Что сделано
+- **kpp/lpr/** (новый пакет, miniforge-сторона):
+  - readers.py — каталог readers (fast-plate-ocr: MIT, 1.1.0, ONNX
+    cct-s-v2-global, RU/KZ/BY/EU, дефолт; paddle: PaddleOCR PP-OCRv6,
+    Apache-2.0, RU, «задел»); статус — subprocess anpr-venv
+    (scripts/lpr_readers.py --check, кэш 300 c); read_crop —
+    subprocess scripts/lpr_crop.py (graceful: файл/venv/пакет
+    отсутствуют → статус, crash нет). active_reader(cfg) (lpr.active),
+    env_model() (env KPP_LPR_MODEL → карточка).
+  - ab.py — A/B: lpr.ab_test (off|0..100), pick_second —
+    sha256(нормализованный номер) % 100 < доля (стабильно: один номер
+    всегда в A или B; cyr/lat — одна группа).
+  - stats.py — LPRStats (thread-safe агрегаты: n, avg latency/conf,
+    last; on_main/on_ab).
+  - datasets.py — датасет из подтверждённых проездов (in_db=1 + кроп
+    из shadow/crops): kpp/datasets/<name>/{crops,dataset.csv} в
+    каноническом формате fast-plate-ocr fine-tune
+    (image_path,plate_text,plate_region; BY→Belarus, RU/KZ/EU→OTHER);
+    экспорт zip (csv + кропы + README с CLI fine-tune); delete/list.
+    Секреты/URL-камер в экспорт не попадают.
+- **scripts/lpr_snap.py**: --reader (env KPP_LPR_READER / config
+  lpr.active): fastplate — p1-путь как был; paddle — _PaddleReader
+  (адаптер PlateReader, только публичный API; не установлен →
+  fallback fast-plate-ocr + reader_note). **scripts/lpr_crop.py**,
+  **scripts/lpr_readers.py** (новые, anpr-venv).
+- **KPP_CROSSINGS.SECOND_RESULT** (additive varchar(512), миграция
+  try/except как PLATEIMG; InMemory+Firebird add/query) — A/B-результат
+  JSON {reader,text,conf,latency_ms,available,match}.
+- **shadow**: ShadowMonitor(ab_share, active_reader, lpr_stats) —
+  --reader в lpr_snap, latency→LPRStats.on_main, _ab_second на новой
+  строке проезда (hash-номера; ошибка A/B не трогает основную строку);
+  reload_cfg(sh, lpr=...) — hot; shadow_run.py — wiring +
+  ConfigWatcher(lpr).
+- **config**: lpr.active ∈ {fastplate,paddle}, lpr.ab_test — валидация
+  v2+v3; classify_restart: lpr.* — hot (kpp-shadow перечитывает).
+- **UI (LPR-таб, отдельный, 7-я вкладка)**: карточки readers (версия/
+  форматы/лицензия/двигатель/статус «установлен|не установлен»,
+  «активная», «сделать активной» — без правки ядра, hot,
+  restart_required пуст), env KPP_LPR_MODEL в заголовке, A/B (селект
+  off/50/100 + «Применить» + отчёт-сравнение: accuracy на
+  подтверждённых, conf, latency), live-статистика (shadow), датасеты
+  (создание: имя/период/чекпоинт; список; экспорт zip; удаление).
+  API: GET /api/lpr, POST /api/lpr/dataset, GET /api/lpr/dataset/
+  export?name= (zip), DELETE /api/lpr/dataset?name= (registered ДО
+  catch-all /api/{cp}/{kind}).
+- **Дока**: .docs/lpr-training.md (датасет, fine-tune CLI fpo,
+  установка PaddleOCR, что даёт A/B, границы).
+- Тесты: tests/test_lpr_tab.py (18), tests/e2e/test_lpr.py (5);
+  обновлены test_settings.py / test_settings_ux.py (7 вкладок).
+
+### Приёмка
+- test_product --full GREEN: A+B 290 (unit LPR +18), C e2e 67 (+5),
+  D lpr 8, E feed 1 (tests/report-2026-12-06_201718.txt).
+- node --check OK. Скрин: .docs/shots/lpr_tab.png (карточки, A/B-отчёт
+  100%/50% на подтверждённых, live-статистика, датасет 2026-12-example).
+- e2e grep: в export-zip нет rtsp://, паролей, URL-камер, токенов.
+- PaddleOCR отсутствует — graceful: UI «не установлен (pip install
+  paddleocr…)», A/B read_crop available=false, lpr_snap fallback
+  fast-plate-ocr.
+
+### Риски/ограничения
+- E feed — нестабилен под нагрузкой полного прогона (3 RED подряд
+  «кадры не пришли в WS: 0» → GREEN на повторе; изолированно всегда
+  GREEN; эффект был и до 7.5 — report-2026-12-06_191148). Доследовать
+  отдельно (тайминги anpr_feed под CPU-нагрузкой), не блокер фазы.
+- A/B: latency основного reader'а в отчёте — из live-статистики
+  (в строку проезда не пишется) — в отчёте «—», второй — точный.
+- main_acc в A/B-отчёте = 100% по построению (номер в строке = чтение
+  основного reader'а) — честно показано в UI-подписи.
+- Кастомные (дообученные) модели: env KPP_LPR_MODEL + A/B; карточка
+  «custom (дата/N/acc)» — не в фазе (задел: CATALOG расширяется).
+- anpr-pipeline site-packages не модифицирован; live-сервисы/anpr-feed
+  не тронуты; A/B — на dev/e2e (shadow live — включится через
+  lpr.ab_test в config + рестарт kpp-shadow при желании).
+- kpp/datasets/ — .gitignore (локальный артефакт).

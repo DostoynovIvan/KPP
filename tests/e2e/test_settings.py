@@ -263,7 +263,7 @@ def test_ui_settings_tab(page, cfg_server):
     page.goto(cfg_server["base_url"])
     # вкладка появляется
     tabs = page.locator(".tabs .tab")
-    assert tabs.count() == 6  # + «Аналитика» (фаза 5)
+    assert tabs.count() == 7  # + «Аналитика» (5), «LPR» (7.5)
     page.locator(".tabs .tab").nth(4).click()
     page.wait_for_function(
         "var el = document.querySelector('input[data-path=\"devices.con.host\"]'); el && el.value !== ''",

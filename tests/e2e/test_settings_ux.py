@@ -175,10 +175,11 @@ def _go_settings(page):
 
 def test_clickthrough_all_6_tabs(page2, srv):
     tabs = page2.locator(".tabs .tab")
-    assert tabs.count() == 6
-    names = [tabs.nth(i).text_content().strip() for i in range(6)]
-    assert "Настройки" in names
-    for i in range(6):
+    # Faza 7.5: + вкладка «LPR» (7); clickthrough — по всем, без pageerror
+    assert tabs.count() == 7
+    names = [tabs.nth(i).text_content().strip() for i in range(7)]
+    assert "Настройки" in names and "LPR" in names
+    for i in range(7):
         tabs.nth(i).click()
         page2.wait_for_timeout(300)
     # v3-вариант виден, v2-вариант скрыт
