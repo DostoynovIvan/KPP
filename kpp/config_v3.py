@@ -170,6 +170,11 @@ def migrate_v2_to_v3(cfg: dict) -> dict:
     out["api"] = {"enabled": bool(api.get("enabled", True)),
                   "rate_limit_per_min": int(api.get(
                       "rate_limit_per_min", 60))}
+    # фАЗА 7.4: dwell (пребывание) — overstay-порог + политика повторного entry
+    dw = cfg.get("dwell") if isinstance(cfg.get("dwell"), dict) else {}
+    out["dwell"] = {"overstay_minutes": int(dw.get("overstay_minutes", 480)),
+                    "policy": dw.get("policy") if dw.get("policy") in
+                    ("last", "ignore") else "last"}
     return out
 
 
@@ -533,6 +538,17 @@ def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
             r = api.get("rate_limit_per_min")
             if r is not None and (not _is_int(r) or not 1 <= r <= 100000):
                 _err(errors, "api.rate_limit_per_min", "целое 1..100000")
+    if "dwell" in cfg:
+        dw = cfg["dwell"]
+        if not isinstance(dw, dict):
+            _err(errors, "dwell", "объект {overstay_minutes, policy}")
+        else:
+            m = dw.get("overstay_minutes")
+            if m is not None and (not _is_int(m) or not 0 <= m <= 100000):
+                _err(errors, "dwell.overstay_minutes",
+                     "целое 0..100000 (0 — выкл)")
+            if "policy" in dw and dw["policy"] not in ("last", "ignore"):
+                _err(errors, "dwell.policy", "last | ignore")
 
     devices = cfg.get("devices") or {}
     if not isinstance(devices, dict):
@@ -562,8 +578,8 @@ def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
     _ok2, err2 = _v2({**cfg, "schema": SCHEMA_VERSION})
     for e in err2:
         top = e.split(":", 1)[0].split(".", 1)[0]
-        if top in ("cameras", "checkpoints", "modbus"):
-            continue        # в v3-форме — проверено выше по v3-правилам
+        if top in ("cameras", "checkpoints", "modbus", "dwell"):
+            continue        # v3-форме — проверено выше (dwell — фАЗА 7.4)
         errors.append(e)
     return (not errors), errors
 

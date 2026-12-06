@@ -58,7 +58,10 @@ class EventEngine:
                  clock: Callable[[], float] = time.time,
                  auto_open: bool = False,
                  on_action: Optional[Callable[[Action], None]] = None,
-                 crossings_source: str = "shadow"):
+                 crossings_source: str = "shadow",
+                 dwell_overstay_s: float = 480 * 60.0,
+                 dwell_policy: str = "last",
+                 on_overstay=None):
         self.repo = repo
         self.cfgs = cfgs
         self.clock = clock
@@ -67,6 +70,11 @@ class EventEngine:
         self.actions: list[Action] = []
         # кто пишет KPP_CROSSINGS: shadow | di | both (design §3, hot)
         self.crossings_source = crossings_source
+        # фАЗА 7.4: dwell (пребывание) — hot (dwell.overstay_minutes=0 — выкл)
+        self.dwell_overstay_s = float(dwell_overstay_s)
+        self.dwell_policy = dwell_policy if dwell_policy in ("last", "ignore") else "last"
+        # задел на webhook-out (7.6): on_overstay(visit, minutes)
+        self.on_overstay = on_overstay
         # снапы capture для строк проезда DI-контуром (frame, plateimg)
         self._capture_snaps: dict[str, tuple[str, str]] = {}
         self._st = {
@@ -182,11 +190,27 @@ class EventEngine:
         car = None
         if cfg.kind == "entry":
             car = self.repo.find_car(plate) if plate else None
-            v = self.repo.open_visit(
-                plate, car.id if car else None, source=actor,
-                entry_ts=now, entry_cp=cp, confidence=conf, rect=rect)
-            self._log("passed_entry", cp, actor=actor, plate=plate,
-                      detail=f"visit#{v.id} {actor} conf={conf:.2f}")
+            # фАЗА 7.4: повторный entry без exit — политика dwell_policy:
+            # last — старое visit закрывается как orphan, новый visit;
+            # ignore — повторный entry не создаёт новый visit (только проезд).
+            prev = self.repo.find_open_visit(plate) if plate else None
+            if prev is not None and self.dwell_policy == "ignore":
+                self._log("repeat_entry_ignored", cp, actor=actor, plate=plate,
+                          detail=f"повторный въезд при открытом visit#{prev.id} — "
+                                 f"новый visit НЕ создан (dwell_policy=ignore)")
+            else:
+                if prev is not None:
+                    self.repo.abandon_open_visit(
+                        plate, note="повторный въезд (dwell_policy=last)")
+                    self._log("repeat_entry_replaced", cp, actor=actor,
+                              plate=plate,
+                              detail=f"повторный въезд: visit#{prev.id} → orphan, "
+                                     f"новый visit (dwell_policy=last)")
+                v = self.repo.open_visit(
+                    plate, car.id if car else None, source=actor,
+                    entry_ts=now, entry_cp=cp, confidence=conf, rect=rect)
+                self._log("passed_entry", cp, actor=actor, plate=plate,
+                          detail=f"visit#{v.id} {actor} conf={conf:.2f}")
         else:
             if plate:
                 v = self.repo.close_visit(plate, now, cp)
@@ -328,7 +352,51 @@ class EventEngine:
                 self._log("capture_timeout", cp,
                           detail="нет результата распознавания за TTL")
                 fired.append("capture_timeout")
+        fired += self._check_overstay(now)
         return fired
+
+    def _check_overstay(self, now: float) -> list[str]:
+        """ФАЗА 7.4: overstay — in-progress visit дольше порога.
+
+        Одно событие на visit (идемпотентно: проверка по KPP_EVENTS —
+        detail содержит visit#<id>, переживает рестарт). Порог 0 — выкл.
+        Кênh уведомления: KPP_EVENTS (kind=overstay, попадает в инциденты)
+        + on_overstay(visit, minutes) — задел на webhook-out (7.6).
+        """
+        out: list[str] = []
+        if self.dwell_overstay_s <= 0:
+            return out
+        for v in self.repo.open_visits():
+            dur = now - v.entry_ts
+            if dur < self.dwell_overstay_s:
+                continue
+            already = any(
+                e.kind == "overstay" and e.plate == v.plate
+                and f"visit#{v.id}" in e.detail
+                for e in self.repo.events_between(v.entry_ts, now,
+                                                  kinds={"overstay"}))
+            if already:
+                continue
+            minutes = int(dur // 60)
+            self._log("overstay", v.entry_cp, plate=v.plate,
+                      detail=(f"visit#{v.id}: на территории {minutes} мин "
+                              f"> порога {int(self.dwell_overstay_s // 60)} мин "
+                              f"(dwell.overstay_minutes)"))
+            if self.on_overstay:
+                try:
+                    self.on_overstay(v, minutes)
+                except Exception:  # noqa: BLE001 — хук не роняет движок
+                    pass
+            out.append("overstay")
+        return out
+
+    def set_dwell(self, overstay_s: Optional[float] = None,
+                  policy: Optional[str] = None):
+        """ФАЗА 7.4: hot-применение dwell.* (config v3, без рестарта)."""
+        if overstay_s is not None:
+            self.dwell_overstay_s = max(0.0, float(overstay_s))
+        if policy in ("last", "ignore"):
+            self.dwell_policy = policy
 
     # ------------------------------------------------------------------ hot reload
     def reload_cfgs(self, new_cfgs: dict[str, CPCfg],

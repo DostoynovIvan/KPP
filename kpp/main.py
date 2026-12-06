@@ -158,7 +158,12 @@ def build(config: dict, cfg_path: str | None = None,
     engine = EventEngine(repo=repo, cfgs=cfgs, auto_open=auto_open,
                          on_action=_on_action,
                          crossings_source=config.get("shadow", {}).get(
-                             "crossings_source", "shadow"))
+                             "crossings_source", "shadow"),
+                         # фАЗА 7.4: dwell (hot; 0 — выкл)
+                         dwell_overstay_s=float((config.get("dwell") or {}).get(
+                             "overstay_minutes", 480)) * 60.0,
+                         dwell_policy=(config.get("dwell") or {}).get(
+                             "policy", "last"))
 
     # --- камеры (dev_cams=true — mock-камеры без сети)
     use_mock = bool(config.get("dev_cams", False))

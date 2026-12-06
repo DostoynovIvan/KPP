@@ -166,6 +166,77 @@ def m5_stays(repo, t0: float, t1: float, now: float) -> dict:
     }
 
 
+def dwell(repo, t0: float, t1: float, now: float,
+          plate: Optional[str] = None, top_n: int = 10,
+          limit: int = 500) -> dict:
+    """ФАЗА 7.4: пребывание (dwell) — полный срез KPP_VISITS.
+
+    on_site (in-progress, end=null), per-vehicle (сумма/среднее/макс/
+    кол-во), per-day (среднее время присутствия + кол-во), top по
+    суммарному времени, список визитов (для таблицы/экспорта).
+    Orphan-визиты (повторный entry по dwell_policy=last) не входят в
+    агрегаты закрытых, но видны в списке (status='orphan').
+    """
+    visits = repo.visits_between(t0, t1)
+    if plate:
+        visits = [v for v in visits if v.plate == plate.strip().upper()]
+    closed = [v for v in visits if v.status == "closed" and v.duration_s > 0]
+    by_vehicle: dict[str, dict] = {}
+    by_day: dict[str, dict] = {}
+    for v in closed:
+        s = by_vehicle.setdefault(v.plate, {
+            "plate": v.plate, "visits": 0, "total_s": 0.0, "max_s": 0.0,
+            "first": v.entry_ts, "last": v.entry_ts, "driver": ""})
+        s["visits"] += 1
+        s["total_s"] += v.duration_s
+        s["max_s"] = max(s["max_s"], v.duration_s)
+        s["first"] = min(s["first"], v.entry_ts)
+        s["last"] = max(s["last"], v.entry_ts)
+        car = repo.find_car(v.plate)
+        if car and not s["driver"]:
+            s["driver"] = car.driver or ""
+        d = _day(v.entry_ts)
+        day = by_day.setdefault(d, {"visits": 0, "total_s": 0.0})
+        day["visits"] += 1
+        day["total_s"] += v.duration_s
+    for d in by_day.values():
+        d["mean_s"] = (d.pop("total_s") / d["visits"]) if d["visits"] else 0.0
+    on_site = []
+    for v in repo.open_visits():
+        if plate and v.plate != plate.strip().upper():
+            continue
+        if not (t0 <= v.entry_ts < t1):
+            continue
+        on_site.append({"plate": v.plate, "since": v.entry_ts,
+                        "dur_s": max(0.0, now - v.entry_ts),
+                        "source": v.source})
+    top = sorted(by_vehicle.values(), key=lambda x: -x["total_s"])[:top_n]
+    for s in top:
+        s["mean_s"] = s["total_s"] / s["visits"] if s["visits"] else 0.0
+    rows = []
+    for v in sorted(visits, key=lambda x: x.entry_ts, reverse=True)[:limit]:
+        rows.append({
+            "plate": v.plate, "entry_ts": v.entry_ts, "exit_ts": v.exit_ts,
+            "dur_s": (v.duration_s if v.exit_ts is not None else
+                      max(0.0, now - v.entry_ts)),
+            "entry_cp": v.entry_cp, "exit_cp": v.exit_cp,
+            "source": v.source, "status": v.status,
+            "in_progress": v.exit_ts is None})
+    return {
+        "t0": t0, "t1": t1, "now": now,
+        "on_site": on_site,
+        "closed": len(closed),
+        "mean_s": (sum(v.duration_s for v in closed) / len(closed))
+                  if closed else 0.0,
+        "max_s": max((v.duration_s for v in closed), default=0.0),
+        "orphan": sum(1 for v in visits if v.status == "orphan"),
+        "by_vehicle": _sorted_dict(by_vehicle),
+        "by_day": _sorted_dict(by_day),
+        "top": top,
+        "visits": rows,
+    }
+
+
 def m6_passes(repo, t0: float, t1: float, now: float) -> dict:
     """Метрика 6: гостевые пропуски KPP-YYYY-NNNN."""
     issued = used = active = expired_unused = 0
@@ -257,6 +328,7 @@ def analytics(repo, t0: float, t1: float, cp: str | None = None,
         "m3_top_plates": m3_top_plates(crossings, top_n),
         "m4_quality": m4_quality(crossings),
         "m5_stays": m5_stays(repo, t0, t1, now),
+        "m5_dwell": dwell(repo, t0, t1, now, top_n=top_n),
         "m6_passes": m6_passes(repo, t0, t1, now),
         "m7_incidents": m7_incidents(repo, t0, t1),
         "m8_di": m8_di(repo, t0, t1, now),

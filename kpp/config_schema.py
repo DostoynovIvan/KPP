@@ -201,6 +201,19 @@ def validate_config(cfg: dict) -> tuple[bool, list[str]]:
             if r is not None and (not isinstance(r, int)
                                   or not 1 <= r <= 100000):
                 _err(errors, "api.rate_limit_per_min", "целое 1..100000")
+    if "dwell" in cfg:
+        # фАЗА 7.4: dwell (hot: overstay-порог + политика повторного entry)
+        dw = cfg["dwell"]
+        if not isinstance(dw, dict):
+            _err(errors, "dwell", "объект {overstay_minutes, policy}")
+        else:
+            m = dw.get("overstay_minutes")
+            if m is not None and (not isinstance(m, int)
+                                  or not 0 <= m <= 100000):
+                _err(errors, "dwell.overstay_minutes",
+                     "целое 0..100000 (0 — выкл)")
+            if "policy" in dw and dw["policy"] not in ("last", "ignore"):
+                _err(errors, "dwell.policy", "last | ignore")
 
     # --- repo
     repo = cfg.get("repo", {})

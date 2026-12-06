@@ -113,7 +113,7 @@ class DiEvent:
 
 INCIDENT_KINDS = {
     "watchdog_open_timeout", "exit_without_entry", "orphan_exit",
-    "capture_timeout", "relay_fail", "stray_after",
+    "capture_timeout", "relay_fail", "stray_after", "overstay",
 }
 
 
@@ -211,6 +211,18 @@ class InMemoryRepo:
         v.exit_ts = exit_ts
         v.exit_cp = exit_cp
         v.status = "closed"
+        return v
+
+    def abandon_open_visit(self, plate: str, note: str = "") -> Optional[Visit]:
+        """ФАЗА 7.4: повторный entry без exit — закрыть старое пребывание
+        как orphan (status='orphan', exit_ts остаётся NULL — не попадает в
+        статистику закрытых). Политика dwell_policy=last (events.py)."""
+        v = self.find_open_visit(plate)
+        if v is None:
+            return None
+        v.status = "orphan"
+        if note:
+            v.note = note
         return v
 
     def open_visits(self) -> list[Visit]:
@@ -432,6 +444,33 @@ class FirebirdRepo:
                      entry_ts=(ets or 0) / 1000.0, exit_ts=(xts or 0) / 1000.0,
                      entry_cp=ecp or "", exit_cp=xcp or "",
                      confidence=conf or 0.0, rect=rect or "", status=status)
+
+    def abandon_open_visit(self, plate: str, note: str = "") -> Optional[Visit]:
+        """ФАЗА 7.4: dwell_policy=last — старое open-пребывание в orphan.
+        СХЕМА НЕ МЕНЯЕТСЯ: только STATUS (колонка уже есть; NOTE в схеме
+        KPP_VISITS нет — заметка уходит в KPP_EVENTS detail)."""
+        plate = (plate or "").strip().upper()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "select ID from KPP_VISITS where STATUS='open' and PLATE=? "
+                "order by ID desc", [plate])
+            rows = cur.fetchall()
+            if not rows:
+                return None
+            vid = rows[0][0]
+            cur.execute("update KPP_VISITS set STATUS='orphan' where ID=?", [vid])
+            conn.commit()
+            cur.execute(
+                "select PLATE, CAR_ID, SOURCE, ENTRY_TS, EXIT_TS, ENTRY_CP, "
+                "CONFIDENCE, RECT from KPP_VISITS where ID=?", [vid])
+            row = cur.fetchone()
+        (pl, cid, src, ets, xts, ecp, conf, rect) = row
+        return Visit(plate=pl, id=vid, car_id=cid, source=src,
+                     entry_ts=(ets or 0) / 1000.0,
+                     exit_ts=(xts or 0) / 1000.0 if xts else None,
+                     entry_cp=ecp or "", confidence=conf or 0.0, rect=rect or "",
+                     status="orphan", note=note)
 
     def open_visits(self) -> list[Visit]:
         with self._conn() as conn:
