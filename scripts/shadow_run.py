@@ -42,14 +42,13 @@ def main():
     ensure_kpp_di_events(repo)
 
     # камеры: медiamtx :8554 (собственные сессии)
-    # RTSP-креды из rtsp-creds.txt (0600): в конфиге — без пароля (rtsp://@host:554/...)
-    rtsp_creds = ""
-    try:
-        rtsp_creds = open(os.path.join(ROOT, "rtsp-creds.txt")).read().strip()
-    except OSError:
-        pass
+    # RTSP-креды per-камера из rtsp-creds.txt (0600, формат фазы 6):
+    # в конфиге — без пароля (rtsp://@host:554/...), инъекция in-process
+    from kpp.creds import creds_for, read_file as _creds_read
+    _creds_parsed = _creds_read(os.path.join(ROOT, "rtsp-creds.txt"))
     cams = {}
     for name, url in cfg.get("cameras", {}).items():
+        rtsp_creds = creds_for(name, _creds_parsed)
         if rtsp_creds and "://" in url:
             scheme, _, rest = url.partition("://")
             if rest.startswith("@"):

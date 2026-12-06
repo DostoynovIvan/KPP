@@ -118,17 +118,15 @@ def build(config: dict, cfg_path: str | None = None):
 
     # --- камеры (dev_cams=true — mock-камеры без сети)
     use_mock = bool(config.get("dev_cams", False))
-    # RTSP-креды из rtsp-creds.txt (0600): в конфиге — без пароля (rtsp://@host:554/...)
-    rtsp_creds = ""
-    try:
-        rtsp_creds = open(os.path.join(os.path.dirname(__file__), "..",
-                                       "rtsp-creds.txt")).read().strip()
-    except OSError:
-        pass
+    # RTSP-креды per-камера из rtsp-creds.txt (0600, формат фазы 6):
+    # в конфиге — без пароля (rtsp://@host:554/...), инъекция in-process
+    from .creds import creds_for, read_file as _creds_read
+    _creds_parsed = _creds_read(os.path.join(os.path.dirname(__file__), "..",
+                                             "rtsp-creds.txt"))
     cams = {}
     for name, v in config.get("cameras", {}).items():
         name, url, width, quality = _cam_url_width_quality(
-            name, v, rtsp_creds)
+            name, v, creds_for(name, _creds_parsed))
         if use_mock or not url:
             cams[name] = MockSource(name.upper())
         elif url.lower().startswith(("http://", "https://")):
