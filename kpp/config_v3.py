@@ -352,6 +352,22 @@ def view_to_v3(view: dict, disk3: dict) -> dict:
 
 
 # ------------------------------------------------------------------- v3 валидатор
+def _known_kinds_hint() -> str:
+    try:
+        from .drivers import DRIVER_REGISTRY
+        return "доступны: " + (", ".join(sorted(DRIVER_REGISTRY)) or "—")
+    except Exception:  # noqa: BLE001 — drivers не должен падать, но на всякий
+        return "доступны: ipcon-modbus, dry, webhook, onvif, modbus-rtu"
+
+
+def _is_known_kind(kind: str) -> bool:
+    try:
+        from .drivers import DRIVER_REGISTRY
+        return kind in DRIVER_REGISTRY
+    except Exception:  # noqa: BLE001
+        return kind in ("ipcon-modbus", "dry", "webhook", "onvif", "modbus-rtu")
+
+
 def _validate_v3_devices(errors: list, devices: dict):
     for name, d in devices.items():
         p = f"devices.{name}"
@@ -362,6 +378,12 @@ def _validate_v3_devices(errors: list, devices: dict):
         if not isinstance(kind, str) or not kind:
             _err(errors, f"{p}.kind", "строка (ipcon-modbus|modbus|webhook|…)")
             continue
+        if _is_known_kind(kind):
+            pass
+        else:
+            _err(errors, f"{p}.kind",
+                 f"неизвестный драйвер «{kind}»: "
+                 f"{ _known_kinds_hint() } (свои — plugins/<slug>/)")
         if "modbus" in kind:
             _check_port(errors, p, d)
             unit = d.get("unit")

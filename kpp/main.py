@@ -66,6 +66,13 @@ def build(config: dict, cfg_path: str | None = None,
     from .webui import AppState, make_app
     from .config_v3 import (SCHEMA_V3, ensure_v3_file, v3_creds_engine_keys,
                             v3_to_v2_view)
+    from .drivers import DriverError, build_driver, discover_plugins
+
+    # фАЗА 7.1c: плагины ДО миграции/валидации — валидатор знает kinds.
+    # Сломанный плагин — только log + status-card, сервис стартует.
+    plugin_status = discover_plugins(
+        os.path.join(os.path.dirname(os.path.abspath(cfg_path)), "plugins")) \
+        if cfg_path else []
 
     # фАЗА 7.1b: авто-миграция при старте (решение заказчика): disk v2 →
     # идемпотентный v3 + бэкап .bak-v2 (первый раз) + лог-строка.
@@ -110,16 +117,31 @@ def build(config: dict, cfg_path: str | None = None,
     auto_open = config.get("auto_open", False)
     mb = config.get("modbus", {})
 
-    # --- реле
-    device = None
-    if mb.get("enabled") and not dry_run:
-        from .modbus import ModbusDevice
-        device = ModbusDevice(host=mb["host"], port=mb.get("port", 502),
-                              unit=mb.get("unit", 1))
+    # --- Driver-слой (7.1c): устройство актуатора
+    # v3-нативный выбор: devices.<id> (первое «актуаторное»: modbus/dry/
+    # webhook/rtu, кроме onvif); v2/live: секция modbus → ipcon-modbus.
+    _ACT_KINDS = ("ipcon-modbus", "modbus-rtu", "dry", "webhook")
+    dev_cfg = None
+    if raw_config.get("schema") == SCHEMA_V3:
+        for did in sorted((raw_config.get("devices") or {})):
+            d = raw_config["devices"].get(did) or {}
+            if str(d.get("kind") or "") in _ACT_KINDS:
+                dev_cfg = {**d, "id": did}
+                break
+    if dev_cfg is None and mb:
+        dev_cfg = {"kind": "ipcon-modbus", **mb}
+    driver_obj = None
+    if dev_cfg and dev_cfg.get("enabled") and not dry_run:
+        try:
+            driver_obj = build_driver(dev_cfg, config)
+        except DriverError as e:
+            logging.getLogger("kpp").error(
+                "driver: %s — актуатор отключён, сервис стартует без него", e)
     allowed = set()
     for c in config["checkpoints"].values():
         allowed |= {c["open_relay"], c["close_relay"]}
-    relay = RelayManager(device=device, dry_run=dry_run, allowed_coils=allowed,
+    relay = RelayManager(driver=driver_obj, dry_run=dry_run,
+                         allowed_coils=allowed,
                          on_audit=lambda a, cp, pl, d: repo.add_event(
                              "relay", cp=cp, actor=a, plate=pl, detail=d),
                          pulse_ms=mb.get("pulse_ms", 1000))
@@ -127,7 +149,8 @@ def build(config: dict, cfg_path: str | None = None,
     def _on_action(act):
         if act.kind in ("open", "close"):
             relay.command(act.relay, act.on, actor=act.actor, cp=act.cp,
-                          plate=act.plate, reason=act.reason)
+                          plate=act.plate, reason=act.reason,
+                          action=act.kind)
         elif act.kind == "alarm":
             repo.add_event("alarm", cp=act.cp, actor=act.actor,
                            plate=act.plate, detail=act.reason)
@@ -172,11 +195,11 @@ def build(config: dict, cfg_path: str | None = None,
 
     # --- DI-поллер (фаза 4: DI0–3 из config, hot-reload мапы, count ≤ 4)
     dip = None
-    if mb.get("enabled") and mb.get("poll_s") and not use_mock and config.get("di_poll", False):
-        from .modbus import ModbusDevice
-        dev = ModbusDevice(host=mb["host"], port=mb.get("port", 502),
-                           unit=mb.get("unit", 1))
-        dip = DIPoller(dev, cfgs, engine, mb.get("poll_s", 1.0))
+    if (driver_obj is not None and getattr(driver_obj, "supports_di", False)
+            and mb.get("poll_s") and not use_mock
+            and config.get("di_poll", False)):
+        # DI-поллер через драйвер (ipcon-modbus/modbus-rtu: read_bits FC2)
+        dip = DIPoller(driver_obj, cfgs, engine, float(mb.get("poll_s", 1.0)))
         threading.Thread(target=dip.run, daemon=True).start()
     else:
         dip = None
@@ -202,6 +225,8 @@ def build(config: dict, cfg_path: str | None = None,
                             cfg_path=cfg_path, config=raw_config,
                             raw_config=raw_config))
     app.di_poller = dip
+    app.state.app.driver = driver_obj
+    app.state.app.plugin_status = plugin_status
     return app, ui, recognizer, repo
 
 

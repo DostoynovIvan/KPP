@@ -1229,6 +1229,13 @@ function anExport(fmt){
 // ------------------------------------------------------------ настройки (v2)
 const FMTS = ["ru","kz","by","de","fr","it","es","be","pt","tr"];
 let _cfg = null, _cfgToken = null;
+let _drivers = null;  // реестр драйверов (7.1c): [{kind,name,params,builtin,origin}]
+async function loadDrivers(){
+  try{
+    const r = await fetch('/api/drivers'); const j = await r.json();
+    _drivers = j.drivers||[];
+  }catch(e){ _drivers = null; console.error('drivers:', e); }
+}
 function setPath(o, path, v){ const p = path.split('.'); let s = o;
   for(let i=0;i<p.length-1;i++){ if(typeof s[p[i]]!=='object' || s[p[i]]===null) s[p[i]] = {};
     s = s[p[i]]; } s[p[p.length-1]] = v; }
@@ -1478,29 +1485,60 @@ function _rowHtml(kind, sid, s, roles){
     '<button class="st" onclick="cpDelRow(this)" title="Удалить строку">–</button>'+
     '</div>';
 }
+function _devKindOpts(d){
+  let opts = (_drivers&&_drivers.length)?
+    _drivers.map(m=>[m.kind, m.name+(m.builtin?'':' (плагин)')]):
+    [['ipcon-modbus','ipcon-modbus (наш контроллер)'],['modbus-rtu','Modbus RTU (RS-485)'],['onvif','ONVIF (PTZ/snapshot)'],['dry','dry (демо, команды в журнал)'],['webhook','webhook (любой HTTP)']];
+  const cur = d.kind||'';
+  if(cur && !opts.some(o=>o[0]===cur)) opts.push([cur, cur+' (неизвестный тип)']);
+  return opts;
+}
+function _devParamsHtml(id, d){
+  const m = (_drivers||[]).find(x=>x.kind===(d.kind||''));
+  if(!m) return '<div class="fld"><div class="hint" style="color:#e8a33d">Неизвестный тип «'+_esc3(d.kind||'')+'»: сохранение будет отклонено валидатором. Выберите доступный тип или подключите плагин (plugins/).</div></div>';
+  return (m.params||[]).map(p=>{
+    const path='devices.'+id+'.'+p[0];
+    const val=(d[p[0]]!=null)?d[p[0]]:p[3];
+    const w=(p[2]==='number')?'width:110px':'width:280px';
+    return '<div class="fld"><label>'+_esc3(p[1])+'</label>'+
+      '<input '+(p[2]==='number'?'type="number" step="any" ':'type="text" ')+
+      'data-path="'+path+'" style="'+w+'" value="'+_esc3(val)+'">'+
+      '<div class="hint">Рестарт: kpp + shadow.</div></div>';
+  }).join('');
+}
+function devKindChange(id){
+  // смена kind: чистим параметры старого драйвера, перерисовываем карточку
+  const cur = collectCfgV3();
+  const d = (cur.devices && cur.devices[id]) || {};
+  const m = (_drivers||[]).find(x=>x.kind===d.kind);
+  const keep = {kind: d.kind, enabled: d.enabled, reserved: d.reserved};
+  if(m) for(const p of m.params) if(d[p[0]]!=null) keep[p[0]] = d[p[0]];
+  cur.devices[id] = keep;
+  const el = document.querySelector('#cfg-devs [data-path="devices.'+id+'.kind"]');
+  let card = el;
+  while(card && !(card.tagName==='DIV' && (card.getAttribute('style')||'').includes('border-bottom')))
+    card = card.parentElement;
+  if(!card) return;
+  card.innerHTML = _devCardV3(id, keep);
+  for(const el2 of card.querySelectorAll('[data-path]')){
+    const v = getPath(cur, el2.dataset.path);
+    if(el2.type==='checkbox') el2.checked = !!v;
+    else if(el2.tagName==='SELECT'){ if(v!=null) el2.value = String(v); }
+    else if(Array.isArray(v)) el2.value = v.join(', ');
+    else if(v!=null) el2.value = v;
+  }
+}
 function _devCardV3(id, d){
-  const isMb = /modbus/.test(d.kind||'');
   const res = d.reserved||{};
-  const kinds = [['ipcon-modbus','ipcon-modbus (наш контроллер)'],['modbus-tcp','Modbus TCP (generic)'],['modbus-rtu','Modbus RTU (RS-485)'],['onvif','ONVIF (PTZ/snapshot)'],['dry','dry (демо, команды в журнал)'],['webhook','webhook (любой HTTP)']];
+  const kinds = _devKindOpts(d);
   return '<div style="border-bottom:1px solid #26303f;padding-bottom:14px;margin-bottom:14px">'+
     '<b style="font-size:14px">Устройство <span class="tag">'+id+'</span></b>'+
     '<button class="st" onclick="devDel(\\''+id+'\\')" style="float:right">Удалить</button>'+
-    '<div class="fld" style="margin-top:8px"><label>Тип</label>'+
-    '<select data-path="devices.'+id+'.kind" style="width:220px">'+kinds.map(o=>'<option value="'+o[0]+'"'+(o[0]===(d.kind||'ipcon-modbus')?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>'+
-    '<div class="hint">Тип устройства: контроллер (Modbus), ONVIF-камера, dry (демо), webhook (любой HTTP). Рестарт: kpp + shadow.</div></div>'+
-    (isMb ?
-    '<div class="fld"><label>Адрес (IP / порт / unit)</label>'+
-    '<input type="text" data-path="devices.'+id+'.host" style="width:150px" value="'+_esc3(d.host||'')+'">'+
-    '<input type="number" data-path="devices.'+id+'.port" style="width:70px">'+
-    '<input type="number" data-path="devices.'+id+'.unit" style="width:60px" title="Modbus unit">'+
-    '<div class="hint">IP-адрес контроллера, порт Modbus (502), номер на шине (unit). Рестарт: kpp + shadow.</div></div>'+
-    '<div class="fld"><label>Параметры</label>'+
-    'опрос <input type="number" step="0.1" data-path="devices.'+id+'.poll_s" style="width:60px"> с '+
-    'импульс реле <input type="number" data-path="devices.'+id+'.pulse_ms" style="width:70px"> мс '+
-    'DI-входов <input type="number" data-path="devices.'+id+'.di_count" style="width:60px">'+
-    ' <label style="font-weight:400"><input type="checkbox" data-path="devices.'+id+'.enabled"> включён</label>'+
-    '<div class="hint">Интервал опроса датчиков, длительность импульса реле, количество DI-входов. Рестарт: kpp + shadow.</div></div>'
-    : '')+
+    '<div class="fld" style="margin-top:8px"><label>Тип (драйвер)</label>'+
+    '<select data-path="devices.'+id+'.kind" onchange="devKindChange(\\''+id+'\\')" style="width:280px">'+kinds.map(o=>'<option value="'+o[0]+'"'+(o[0]===(d.kind||'ipcon-modbus')?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>'+
+    '<label style="font-weight:400;margin-left:10px"><input type="checkbox" data-path="devices.'+id+'.enabled"> включён</label>'+
+    '<div class="hint">Драйвер устройства: контроллер (Modbus TCP/RTU), ONVIF-камера, dry (демо), webhook (любой HTTP) — из реестра + плагинов plugins/. Рестарт: kpp + shadow.</div></div>'+
+    _devParamsHtml(id, d)+
     '<div class="fld"><label>Reserved-каналы (автоматика заказчика — НЕ использовать)</label>'+
     'DI <input type="text" data-path="devices.'+id+'.reserved.di" style="width:130px" placeholder="например 4, 5">'+
     ' DO <input type="text" data-path="devices.'+id+'.reserved.do" style="width:130px" placeholder="например 4, 5">'+
@@ -1844,6 +1882,7 @@ function collectCfgV2(){
 }
 async function loadCfg(){
   try{
+    await loadDrivers();
     const r = await fetch('/api/config'); const j = await r.json();
     _cfgToken = j.restart_token;
     _cfgCreds = j.creds||{};
@@ -2333,6 +2372,26 @@ def make_app(app: AppState) -> FastAPI:
                         taxi="Такси" in (car.notes or ""))
         png = render_card(pass_no, inp, _t.time())
         return Response(content=png, media_type="image/png")
+
+    @api.get("/api/actuator", dependencies=[Depends(_check_auth)])
+    def actuator_now():
+        """Драйвер-актуатор (7.1c): kind, health, state по каналам 0–3.
+        driver=None — dry_run или disabled (команды только в аудит)."""
+        drv = getattr(app, "driver", None)
+        if drv is None:
+            return {"ok": True, "driver": None,
+                    "detail": "актуатор не подключён (dry_run или disabled)"}
+        return {"ok": True, "driver": drv.kind,
+                "health": drv.health(),
+                "channels": {str(ch): drv.state(ch) for ch in range(4)}}
+
+    @api.get("/api/drivers", dependencies=[Depends(_check_auth)])
+    def drivers_now():
+        """Driver-реестр (7.1c): встроенные + плагины (plugins/) для UI:
+        devices-секция выбирает kind из доступных, params — по manifest."""
+        from .drivers import manifest as _drv_manifest
+        return {"drivers": _drv_manifest(),
+                "plugins": list(getattr(app, "plugin_status", []))}
 
     @api.get("/api/di", dependencies=[Depends(_check_auth)])
     def di_now():
