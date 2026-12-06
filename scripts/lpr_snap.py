@@ -18,15 +18,56 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("ANPR_PLATE_HMAC_PEPPER", "0" * 64)
 
 
-def _build_models():
+def _build_models(reader_id="fastplate"):
     from anpr.config import Settings
     from anpr.detector.fast_alpr import FastAlprDetector
     from anpr.ocr.fast_plate import FastPlateOcr
     settings = Settings(plate_hmac_pepper="0" * 64)
     det = FastAlprDetector(model_name=settings.detector_model,
                            conf_threshold=settings.detector_conf_threshold)
-    reader = FastPlateOcr(model_name=settings.ocr_model, device=settings.device)
-    return det, reader, settings
+    note = ""
+    if reader_id == "paddle":
+        try:
+            reader = _PaddleReader()
+            note = "paddle (задел A/B)"
+        except ImportError:
+            reader = FastPlateOcr(model_name=settings.ocr_model,
+                                  device=settings.device)
+            note = ("paddle не установлен — fallback на fast-plate-ocr; "
+                    "pip install paddleocr в anpr-venv")
+    else:
+        reader = FastPlateOcr(model_name=settings.ocr_model,
+                              device=settings.device)
+    return det, reader, settings, note
+
+
+class _PaddleReader:
+    """Faza 7.5: PaddleOCR-адаптер (протокол PlateReader: read/read_batch).
+    Ядро anpr-pipeline не модифицируется — только публичный API."""
+
+    def __init__(self):
+        from paddleocr import PaddleOCR
+        self._ocr = PaddleOCR(lang="ru", use_angle_cls=False)
+
+    def _one(self, crop):
+        from anpr.ocr.base import OcrResult
+        res = self._ocr.predict(crop)
+        best = None
+        for page in res or []:
+            rec_texts = getattr(page, "rec_texts", None) or []
+            rec_scores = getattr(page, "rec_scores", None) or []
+            for txt, sc in zip(rec_texts, rec_scores):
+                if txt and (best is None or sc > best[1]):
+                    best = (txt, float(sc))
+        if best is None:
+            return None
+        return OcrResult(text=best[0], confidence=best[1])
+
+    def read(self, crop):
+        return self._one(crop)
+
+    def read_batch(self, crops):
+        return [self._one(c) for c in crops]
 
 
 def main():
@@ -36,6 +77,9 @@ def main():
                     help="апскейл малого кадра (совместимость со старым easyocr-вызовом)")
     ap.add_argument("--out-dir", default=None,
                     help="каталог для кропов номера (без него кропы не пишутся)")
+    ap.add_argument("--reader", default=os.environ.get("KPP_LPR_READER",
+                                                       "fastplate"),
+                    help="fastplate (p1, дефолт) | paddle (задел A/B)")
     args = ap.parse_args()
 
     import cv2
@@ -54,7 +98,7 @@ def main():
         # кропы сохраняем в исходных координатах кадра (для UI)
         scale = 1.0
 
-    det, reader, settings = _build_models()
+    det, reader, settings, reader_note = _build_models(args.reader)
     from anpr.pipeline import infer_image
     # MASK OSD: камеры КПП (Hikvision) рисуют таймкод (верх-лево) и
     # "Camera 01" (низ-право) поверх картинки — детектор читал их как таблички
@@ -112,7 +156,8 @@ def main():
             conf = best["conf"]
             plateimg = best.get("crop")
     print(json.dumps({"plate": plate, "conf": conf,
-                      "det": round(det_max, 4),
+                      "det": round(det_max, 4), "reader": args.reader,
+                      "reader_note": reader_note,
                       "candidates": cands, "plateimg": plateimg},
                      ensure_ascii=False))
 

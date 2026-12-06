@@ -41,6 +41,9 @@ class ShadowMonitor:
                  lpr_scale: float = 1.0,
                  car_session_gap_s: float = 60.0,
                  crossings_source: str = "shadow",
+                 ab_share: int = 0,
+                 active_reader: str = "fastplate",
+                 lpr_stats=None,
                  clock=time.time, log=print):
         self.cams = cams
         self.log_dir = log_dir
@@ -54,6 +57,10 @@ class ShadowMonitor:
         self.car_session_gap_s = car_session_gap_s
         # фаза 4: кто пишет KPP_CROSSINGS (shadow | di | both, hot-атрибут)
         self.crossings_source = crossings_source
+        # Faza 7.5: LPR A/B (hot-атрибуты; lpr.ab_test / lpr.active из config)
+        self.ab_share = int(ab_share or 0)
+        self.active_reader = active_reader or "fastplate"
+        self.lpr_stats = lpr_stats
         self.clock = clock
         self.log = log
         self.dev = ModbusDevice(mb_host, mb_port, unit=mb_unit)
@@ -156,18 +163,33 @@ class ShadowMonitor:
     def _lpr(self, frame_path: str):
         with self._lpr_lock:
             try:
+                t0 = time.monotonic()
                 out = subprocess.run(
                     [LPR_PY,
                      os.path.join(os.path.dirname(os.path.dirname(
                          os.path.abspath(__file__))),
                          "scripts", "lpr_snap.py"),
                      frame_path, "--scale", str(self.lpr_scale),
-                     "--out-dir", os.path.join(self.log_dir, "crops")],
+                     "--out-dir", os.path.join(self.log_dir, "crops"),
+                     "--reader", self.active_reader],
                     capture_output=True, text=True, timeout=120)
-                return json.loads(out.stdout.strip().splitlines()[-1])
+                res = json.loads(out.stdout.strip().splitlines()[-1])
+                self._lpr_stats_done(
+                    (time.monotonic() - t0) * 1000.0,
+                    float(res.get("conf") or 0.0))
+                return res
             except Exception as e:
                 self.log(f"shadow: LPR fail: {e!r}")
                 return {}
+
+    def _lpr_stats_done(self, latency_ms: float, conf: float):
+        """Faza 7.5: live-статистика LPR (LPR-таб); crash нет."""
+        if self.lpr_stats is None:
+            return
+        try:
+            self.lpr_stats.on_main(latency_ms, conf, self.active_reader)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _check_crossings(self, di_now: Optional[list[int]]):
         now = self.clock()
@@ -208,6 +230,10 @@ class ShadowMonitor:
                        "di": list(di_now) if di_now else [],
                        "source": "camera-motion", "frame": path,
                        "plateimg": plateimg}
+                # Faza 7.5: A/B — доля проездов (hash-номера, стабильно)
+                # вторым reader'ом; результат рядом (second_result, JSON).
+                if (self.ab_share > 0 and plate and plateimg):
+                    self._ab_second(rec, plate, plateimg)
                 try:
                     c = self.repo.add_crossing(rec)
                     self._sessions[name] = {"last_ts": now,
@@ -234,8 +260,36 @@ class ShadowMonitor:
                 ses["last_ts"] = now
             self.log(f"shadow: motion {name} plate={plate} conf={conf}")
 
+    def _ab_second(self, rec: dict, plate: str, plateimg: str) -> None:
+        """Faza 7.5: A/B — второй reader (paddle-задел) на доле проездов.
+        Crash нет: ошибка A/B не влияет на основную строку проезда."""
+        try:
+            from .lpr import SECOND_READER, pick_second, read_crop
+            from .plate import normalize_plate
+            if not pick_second(plate, self.ab_share):
+                return
+            second = read_crop(plateimg, SECOND_READER)
+            ok = bool(second.get("available")) and \
+                normalize_plate(second.get("text") or "") == \
+                normalize_plate(plate)
+            rec["second_result"] = json.dumps({
+                "reader": SECOND_READER,
+                "text": second.get("text") or "",
+                "conf": second.get("conf", 0.0),
+                "latency_ms": second.get("latency_ms", 0.0),
+                "available": bool(second.get("available")),
+                "match": ok}, ensure_ascii=False)
+            if self.lpr_stats is not None:
+                try:
+                    self.lpr_stats.on_ab(second.get("latency_ms", 0.0),
+                                         second.get("conf", 0.0), ok)
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as e:  # noqa: BLE001
+            self.log(f"shadow: A/B fail: {e!r}")
+
     # ------------------------------------------------------------------ hot reload
-    def reload_cfg(self, sh: dict):
+    def reload_cfg(self, sh: dict, lpr: dict | None = None):
         """Hot-обновление порогов (config v2, design §2). Читается на каждом
         цикле, поэтому замена атрибута атомарна для логики. modbus.* — не
         сюда (ModbusDevice живёт с __init__ — рестарт kpp-shadow)."""
@@ -250,6 +304,11 @@ class ShadowMonitor:
         self.car_session_gap_s = float(sh.get("car_session_gap_s", self.car_session_gap_s))
         if sh.get("crossings_source") in ("shadow", "di", "both"):
             self.crossings_source = sh["crossings_source"]
+        # Faza 7.5: lpr.* — hot (A/B-доля + активный reader без рестарта)
+        if isinstance(lpr, dict):
+            from .lpr import ab_share as _ab_share, active_reader as _active
+            self.ab_share = _ab_share({"lpr": lpr})
+            self.active_reader = _active({"lpr": lpr})
 
     # ------------------------------------------------------------------ run
     def run(self):

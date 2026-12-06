@@ -65,14 +65,22 @@ def main():
                         mb.get("unit", 3), cams, log_dir, repo=repo,
                         poll_s=sh.get("poll_s", 1.0),
                         max_snaps_day=sh.get("max_snaps_day", 800),
-                        crossings_source=sh.get("crossings_source", "shadow"))
+                        crossings_source=sh.get("crossings_source", "shadow"),
+                        ab_share=ab_share({"lpr": mon_lpr}),
+                        active_reader=active_reader({"lpr": mon_lpr}),
+                        lpr_stats=lpr_stats)
 
     # hot-reload shadow.* (config v2, design §2): mtime 10 c -> validate -> reload
     logging.getLogger("kpp.shadow").info("shadow: hot-reload включён")
     from kpp.config_reload import ConfigWatcher
+    from kpp.lpr import LPRStats, ab_share, active_reader
+    lpr_stats = LPRStats()
+    mon_lpr = cfg.get("lpr") if isinstance(cfg.get("lpr"), dict) else {}
     watch = ConfigWatcher(
         cfg_path,
-        lambda c: mon.reload_cfg(c.get("shadow", {})),
+        lambda c: mon.reload_cfg(c.get("shadow", {}),
+                                 lpr=c.get("lpr") if isinstance(
+                                     c.get("lpr"), dict) else None),
         repo=repo,
         log=lambda *a: logging.getLogger("kpp.shadow").info(*a))
     watch.start()

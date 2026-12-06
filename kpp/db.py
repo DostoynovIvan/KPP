@@ -42,6 +42,7 @@ class Crossing:
     source: str = ""
     frame: str = ""
     plateimg: str = ""     # кроп номера (путь)
+    second_result: str = ""  # FАЗА 7.5: A/B — JSON {reader,text,conf,latency_ms}
 
 
 def ensure_kpp_crossings(repo) -> None:
@@ -64,6 +65,12 @@ def ensure_kpp_crossings(repo) -> None:
             try:
                 cur.execute("alter table KPP_CROSSINGS "
                             "add PLATEIMG varchar(255)")
+            except Exception:
+                pass  # колонка уже есть
+            # FАЗА 7.5: A/B-результат (JSON), additive
+            try:
+                cur.execute("alter table KPP_CROSSINGS "
+                            "add SECOND_RESULT varchar(512)")
             except Exception:
                 pass  # колонка уже есть
         conn.commit()
@@ -251,7 +258,8 @@ class InMemoryRepo:
                      conf=rec.get("conf", 0.0), in_db=bool(rec.get("in_db")),
                      driver=rec.get("driver", ""), di=rec.get("di", []) or [],
                      source=rec.get("source", ""), frame=rec.get("frame", ""),
-                     plateimg=rec.get("plateimg", "") or "")
+                     plateimg=rec.get("plateimg", "") or "",
+                     second_result=rec.get("second_result", "") or "")
         self._crossings.append(c)
         return c
 
@@ -565,17 +573,19 @@ class FirebirdRepo:
                      di=rec.get("di", []) or [],
                      source=rec.get("source", "") or "",
                      frame=rec.get("frame", "") or "",
-                     plateimg=rec.get("plateimg", "") or "")
+                     plateimg=rec.get("plateimg", "") or "",
+                     second_result=rec.get("second_result", "") or "")
         with self._conn() as conn:
             cur = conn.cursor()
             cur.execute(
                 "insert into KPP_CROSSINGS (TS, CP, PLATE, CONF, IN_DB, "
-                "DRIVER, DI, SOURCE, FRAME, PLATEIMG) values "
-                "(?,?,?,?,?,?,?,?,?,?)",
+                "DRIVER, DI, SOURCE, FRAME, PLATEIMG, SECOND_RESULT) values "
+                "(?,?,?,?,?,?,?,?,?,?,?)",
                 [int(c.ts * 1000), c.cp, c.plate[:16], c.conf,
                  1 if c.in_db else 0, c.driver[:255],
                  ",".join(str(int(x)) for x in c.di)[:8],
-                 c.source[:32], c.frame[:255], c.plateimg[:255]])
+                 c.source[:32], c.frame[:255], c.plateimg[:255],
+                 c.second_result[:512]])
             conn.commit()
         return c
 
@@ -605,7 +615,8 @@ class FirebirdRepo:
         with self._conn() as conn:
             cur = conn.cursor()
             sql = (f"select first {int(limit)} TS, CP, PLATE, CONF, IN_DB, DRIVER, "
-                   "DI, SOURCE, FRAME, PLATEIMG from KPP_CROSSINGS "
+                   "DI, SOURCE, FRAME, PLATEIMG, SECOND_RESULT "
+                   "from KPP_CROSSINGS "
                    "where TS >= ? and TS < ?")
             params: list = [int(t0 * 1000), int(t1 * 1000)]
             if cp:
@@ -622,13 +633,15 @@ class FirebirdRepo:
             sql += " order by TS"
             cur.execute(sql, params)
             out = []
-            for (ts, cpc, pl, conf, indb, drv, di, src, frame, pimg) in cur.fetchall():
+            for (ts, cpc, pl, conf, indb, drv, di, src, frame, pimg,
+                 sres) in cur.fetchall():
                 out.append(Crossing(ts=(ts or 0) / 1000.0, cp=cpc or "",
                                     plate=pl or "", conf=conf or 0.0,
                                     in_db=bool(indb), driver=drv or "",
                                     di=[int(x) for x in (di or "").split(",") if x]
                                     , source=src or "", frame=frame or "",
-                                    plateimg=pimg or ""))
+                                    plateimg=pimg or "",
+                                    second_result=sres or ""))
         return out
 
     # ---- DI-история (замыкания/размыкания DI0–3)
