@@ -87,7 +87,7 @@ def test_vault_e2e_ui_save_mask_reveal(v_srv, pw):
         "&& document.getElementById('cfg-v3')", timeout=8000)
     pg.locator('input[data-creduser="cam1"]').fill("matrixuser")
     pg.locator('input[data-credpass="cam1"]').fill(SECRET)
-    pg.locator('#tab4 button:has-text("Сохранить")').click()
+    pg.locator('#tab4 button.open:has-text("Сохранить")').click()
     pg.wait_for_function(
         "document.getElementById('cfg-msg').textContent.includes('Сохранено')",
         timeout=10000)
@@ -123,7 +123,7 @@ def test_vault_e2e_ui_save_mask_reveal(v_srv, pw):
 
     # --- повторный save пустым паролем — значение не меняется
     pg.locator('input[data-creduser="cam1"]').fill("matrixuser")
-    pg.locator('#tab4 button:has-text("Сохранить")').click()
+    pg.locator('#tab4 button.open:has-text("Сохранить")').click()
     pg.wait_for_function(
         """() => { const t = document.getElementById('cfg-msg').textContent;
                    return t.includes('Сохранено') && t.includes('cam1'); }""",

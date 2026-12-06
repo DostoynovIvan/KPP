@@ -49,6 +49,14 @@ def _start_server(cfg, port, tmp_dir, name, auto_migrate=True):
     from kpp.main import build
     import uvicorn
 
+    # фАЗА VAULT: dev-сервер e2e (module-фикстуры) — legacy-режим, как
+    # session-сервер conftest (KPP_VAULT=off): test_creds_ui_writeonly
+    # проверяет rtsp-creds.txt 1-в-1; vault-путь — test_vault.py.
+    # (Иначе при запуске файла standalone vault ON (дефолт) — креды в
+    # vault, legacy-файл не пишется → RED.)
+    import os as _os
+    _os.environ["KPP_VAULT"] = "off"
+
     if auto_migrate and cfg.get("schema") != 3:
         cfg = migrate_v2_to_v3(cfg)
     cfg_dir = tmp_dir if isinstance(tmp_dir, str) else str(tmp_dir)
@@ -152,7 +160,7 @@ def page2(pw, srv):
 def _save_cfg(page):
     rev = page.evaluate("(window._cfgRev||0)")
     page.evaluate("document.getElementById('cfg-msg').textContent=''")
-    page.locator('#tab4 button:has-text("Сохранить")').click()
+    page.locator('#tab4 button.open:has-text("Сохранить")').click()
     page.wait_for_function(
         "document.getElementById('cfg-msg').textContent !== ''",
         timeout=15000)
@@ -192,7 +200,7 @@ def test_clickthrough_all_6_tabs(page2, srv):
     h3s = page2.eval_on_selector_all("#cfg-v3 h3", "els => els.map(e => e.textContent)")
     order = [re.match(r"^(\d)\.", h).group(1) for h in h3s
              if re.match(r"^\d\.", h)]
-    assert order == ["1", "2", "3", "4", "5", "6"], h3s
+    assert order == ["1", "2", "3", "4", "5", "6", "7"], h3s
     assert not page2._test_errors, f"pageerror: {page2._test_errors}"
 
 

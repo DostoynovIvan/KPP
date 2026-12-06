@@ -272,7 +272,7 @@ def test_ui_settings_tab(page, cfg_server):
     assert page.locator('input[data-path="devices.con.host"]').input_value() == "127.0.0.1"
     # смена порога через форму -> hot-применение
     page.locator('input[data-path="shadow.motion_thresh"]').fill("0.045")
-    page.locator('#tab4 button:has-text("Сохранить")').click()
+    page.locator('#tab4 button.open:has-text("Сохранить")').click()
     page.wait_for_function(
         "document.getElementById('cfg-msg').textContent.includes('Сохранено')",
         timeout=10000)
@@ -284,7 +284,7 @@ def test_ui_settings_tab(page, cfg_server):
     assert page.locator('.osd-prev[data-cam="cam1"] .osd-tl').count() == 1
     # restore
     page.locator('input[data-path="shadow.motion_thresh"]').fill("0.012")
-    page.locator('#tab4 button:has-text("Сохранить")').click()
+    page.locator('#tab4 button.open:has-text("Сохранить")').click()
     page.wait_for_function(
         "document.getElementById('cfg-msg').textContent.includes('Сохранено')",
         timeout=10000)

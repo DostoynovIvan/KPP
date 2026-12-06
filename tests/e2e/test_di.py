@@ -45,7 +45,7 @@ def test_e2e_settings_logic_hot(page, kpp_server):
     # crossings_source остаётся shadow (статус-кво фазы 4)
     src = page.locator('select[data-path="shadow.crossings_source"]').input_value()
     assert src == "shadow"
-    page.locator('#tab4 button:has-text("Сохранить")').click()
+    page.locator('#tab4 button.open:has-text("Сохранить")').click()
     page.wait_for_function(
         "document.getElementById('cfg-msg').textContent.includes('Сохранено')",
         timeout=10000)
