@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import subprocess
 import threading
@@ -29,6 +30,7 @@ from .lpr import (CATALOG, LPRStats, SECOND_READER, ab_share,
                   active_reader, create_dataset, delete_dataset,
                   env_model, export_zip, list_datasets, reader_status)
 from .vault import Vault, vault_enabled
+from .webhooks import WebhookDispatcher, _CATEGORY_NAMES
 
 MASK = "••••"
 SECRET_PATHS = ("ui.pass", "repo.password")
@@ -64,6 +66,8 @@ def classify_restart(old: dict, new: dict) -> list[str]:
             continue  # hot (7.4: engine.set_dwell — overstay + policy)
         if parts[0] == "lpr":
             continue  # hot (7.5: kpp-shadow перечитывает lpr.* — active/A-B)
+        if parts[0] == "integrations":
+            continue  # hot (7.6: webhooks out — dispatcher.configure сразу)
         if parts[0] == "anpr":
             u = (RESTART_ANPR_WEB if len(parts) > 1 and parts[1] in
                  ("formats", "detector_conf_threshold") else RESTART_ANPR_FEED)
@@ -93,6 +97,8 @@ def _classify_restart_v3(old: dict, new: dict) -> list[str]:
             continue  # hot (7.4: engine.set_dwell — overstay + policy)
         if parts[0] == "lpr":
             continue  # hot (7.5: kpp-shadow перечитывает lpr.* — active/A-B)
+        if parts[0] == "integrations":
+            continue  # hot (7.6: webhooks out — dispatcher.configure сразу)
         if parts[0] == "api":
             continue  # hot (7.3: флаг /v1 + rate-limit применяются сразу)
         if parts[0] == "anpr":
@@ -220,6 +226,21 @@ class AppState:
         # статистика shadow-инстанса отображается после его запуска —
         # см. док: dev-сервер без shadow — пусто).
         self.lpr_stats = LPRStats()
+        # Faza 7.6: webhooks out — шина (repo.event_listener) + нефер-реестр.
+        # Секреты — vault (webhook:<name>:secret, tg:bot_token); в конфиг/логи
+        # /ответы не попадают (write-only).
+        self.webhooks = WebhookDispatcher(
+            site_id=str(((raw_config or config or {}).get("site") or {})
+                        .get("id") or "kpp"),
+            log=lambda *a: logging.getLogger("kpp").info(
+                "webhooks: %s", a[0] if a else ""))
+        self.webhooks._get_cfg = self.current_config
+        self.webhooks._get_vault = lambda: self.vault
+        try:
+            repo.event_listener = self.webhooks.notify
+        except Exception:  # noqa: BLE001 — шина не роняет UI
+            pass
+        self._webhooks_reload(self.current_config())
         self.restart_token = uuid.uuid4().hex
         self.last_save = None          # {ts, actor, paths}
         # фАЗА 7.1b: self._cfg — config с диска как есть (v3 при disk v3);
@@ -227,6 +248,29 @@ class AppState:
         self._disk_schema = (raw_config or config or {}).get("schema", 2)
 
     # ------------------------------------------------------------- config API
+    def _webhooks_reload(self, cfg: dict) -> None:
+        """Faza 7.6: hot — webhooks из integrations.webhooks + секреты
+        из vault (webhook:<name>:secret). Vault off — без подписи."""
+        integ = cfg.get("integrations") or {}
+        whs = integ.get("webhooks") or []
+        secrets = {}
+        if self.vault is not None and self.vault.available:
+            for w in whs:
+                if not isinstance(w, dict):
+                    continue
+                nm = str(w.get("name") or "")
+                if nm:
+                    try:
+                        secrets[nm] = self.vault.get(
+                            f"webhook:{nm}:secret") or ""
+                    except Exception:  # noqa: BLE001
+                        secrets[nm] = ""
+        try:
+            self.webhooks.configure(whs, secrets)
+        except Exception as e:  # noqa: BLE001
+            logging.getLogger("kpp").warning(
+                "webhooks: configure fail: %r", e)
+
     def current_config(self) -> dict:
         with self._cfg_lock:
             return json.loads(json.dumps(self._cfg))
@@ -319,6 +363,7 @@ class AppState:
         if isinstance(mb, dict) and "di_count" in mb:
             self.di_count = int(mb["di_count"])
         self._set_cfg(raw if raw is not None else cfg)
+        self._webhooks_reload(self.current_config())  # Faza 7.6: hot
         self.repo.add_event("cfg_reload", actor="watch",
                             detail="hot-секции применены (engine/ui)")
 
@@ -582,6 +627,7 @@ class AppState:
         self.last_save = {"ts": ts, "actor": "ui", "paths": paths[:20]}
         restart_required = classify_restart(old_disk, body)
         self.on_config_reload(view, raw=body if self._disk_schema == 3 else None)
+        self._webhooks_reload(self.current_config())
         return True, [], {"restart_required": restart_required, "backup": bak}
 
     def config_status(self) -> dict:
@@ -1155,7 +1201,42 @@ HTML = """<!doctype html>
       <div id="tok-audit" style="display:none;margin-top:8px;max-height:220px;overflow-y:auto;font-size:12px" class="mono"></div>
     </div>
     <div class="hint">Скоп: read-only — по умолчанию. write:config / control:actuator — с подтверждением (публичная поверхность). Значение токена показывается ОДИН раз при создании/ротации — храните его в секретах. Audit: последние 200 вызовов (ts, IP, endpoint, scope, status).</div></div>
-</div>
+  <div class="fld"><label>7. Интеграции (webhooks out, Telegram, внешние системы) <span style="font-weight:400;color:#8fa1b8">— hot, без рестарта</span></label>
+    <div id="integ-wrap">
+      <h3 style="margin:0 0 6px">7. Интеграции (webhooks out, Telegram, внешние системы)</h3>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+        <input type="text" id="wh-name" style="width:150px" placeholder="имя (bitrix24)">
+        <input type="text" id="wh-url" style="width:280px" placeholder="https://host/hook (http/https)">
+        <button class="st" onclick="whSave()">+ Сохранить</button>
+        <button class="st" onclick="whTest()" style="background:#233;color:#2ecc71;border:1px solid #2ecc71;border-radius:6px;padding:4px 10px;cursor:pointer">тестовое событие</button>
+        <span id="wh-msg" style="font-size:12px;color:#8fa1b8"></span>
+      </div>
+      <div style="overflow-x:auto"><table id="wh-table" class="t">
+        <tr><th>Имя</th><th>URL</th><th>Категории</th><th>Секрет</th><th>Доставки</th><th>Последнее</th><th></th></tr>
+      </table></div>
+      <div id="wh-events" style="margin-top:6px"></div>
+      <div id="wh-status" style="margin-top:8px;max-height:200px;overflow-y:auto;font-size:12px" class="mono"></div>
+      <div style="margin-top:10px;padding-top:8px;border-top:1px solid #2a3a55">
+        <b>Telegram (плагин tg-notifier)</b>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px">
+          <label style="font-weight:400"><input type="checkbox" id="tg-enabled"> включить</label>
+          <input type="text" id="tg-chat" style="width:160px" placeholder="chat_id (123456789)">
+          <input type="password" id="tg-token" style="width:200px" placeholder="токен бота (write-only)">
+          <button class="st" onclick="tgSave()">сохранить</button>
+          <span id="tg-msg" style="font-size:12px;color:#8fa1b8"></span>
+        </div>
+        <div id="tg-status" style="margin-top:6px;font-size:12px" class="mono"></div>
+        <div class="hint" style="margin-top:4px">Токен — только в vault (0600), в UI/логах не показывается. Без vault — хранение недоступно. События → Telegram Bot API (stdlib, без зависимостей).</div>
+      </div>
+      <div style="margin-top:10px;padding-top:8px;border-top:1px solid #2a3a55">
+        <b>Внешние системы (задел)</b>
+        <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:6px;font-size:12px">
+          <span><b>Bitrix24</b> — <span id="b24-state">выкл</span><br><span style="color:#8fa1b8">через webhook out: создайте webhook «bitrix24» с URL rest endpoint (см. .docs/integrations.md, готовый пример)</span></span>
+          <span><b>1C</b> — <span id="onec-state">выкл</span><br><span style="color:#8fa1b8">через webhook out: POST в HTTP-сервис 1C (см. .docs/integrations.md)</span></span>
+        </div>
+      </div>
+    </div>
+    <div class="hint">Подпись: HMAC-SHA256 в заголовке X-KPP-Signature (секрет per-webhook, vault). Delivery: retry 3x (backoff), очередь в памяти, дедж 30 с, burst 10/s. Статусы — последние доставки/ошибки (человекочитаемо).</div></div></div>
 </div>
 </div>
 
@@ -1684,15 +1765,27 @@ function anDwellTable(){
   let rows = _dwellData.visits||[];
   if(q) rows = rows.filter(v=>v.plate.includes(q));
   const shown = rows.slice(0,100);
-  anTable('an-dwell', ['Машина','Въезд','Выезд','Время','Статус'],
+    anTable('an-dwell', ['Машина','Въезд','Выезд','Время','Статус',''],
     shown.map(v=>[v.plate||'(без номера)',
       new Date(v.entry_ts*1000).toLocaleString('ru'),
       v.exit_ts? new Date(v.exit_ts*1000).toLocaleString('ru') : '—',
       v.in_progress? '… ('+_fmtDurMin(v.dur_s)+')' : _fmtDurMin(v.dur_s),
-      v.status==='open'? 'на территории' : (v.status==='orphan'? 'брак' : 'закрыт')]));
+      v.status==='open'? 'на территории' : (v.status==='orphan'? 'брак' : 'закрыт'),
+      ((v.status==='open'||v.status==='orphan') && v.plate) ? '<button onclick="visitClose(\\''+v.plate+'\\')" style="background:#233;color:#f0b429;border:1px solid #f0b429;border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer">Закрыть</button>' : '']));
   if(rows.length > shown.length)
     document.getElementById('an-dwell').insertAdjacentHTML('beforeend',
-      '<tr><td colspan="5" style="color:#8fa1b8">… ещё '+(rows.length-shown.length)+' (фильтр по машине)</td></tr>');
+      '<tr><td colspan="6" style="color:#8fa1b8">… ещё '+(rows.length-shown.length)+' (фильтр по машине)</td></tr>');
+}
+// Faza 7.6: ручное закрытие open/orphan-визита (confirm + аудит)
+async function visitClose(plate){
+  if(!confirm('Закрыть визит '+plate+' вручную?\\\\n(orphan/in-progress → закрыт, выход=текущее время; действие в аудите)')) return;
+  try{
+    const r = await fetch('/api/visits/close', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({plate, confirm:true})});
+    const j = await r.json();
+    if(!r.ok) alert('Не удалось: '+(j.detail||r.status));
+    else loadAnalytics();
+  }catch(e){ alert('Ошибка: '+e); }
 }
 // ------------------------------------------------------------ настройки (v2)
 const FMTS = ["ru","kz","by","de","fr","it","es","be","pt","tr"];
@@ -2357,7 +2450,124 @@ async function loadCfg(){
     _cfgCreds = j.creds||{};
     renderCfg(j.config); statusCfg(j);
     renderTokens();
+    loadIntegrations();
   }catch(e){ console.error(e); }
+}
+// ----------------------------------------------------------------- интеграции (7.6)
+const CAT_NAMES = {crossing:'проезды', incident:'инциденты', overstay:'overstay', gate:'откр./закрыт.', config:'конфиг'};
+let _integ = null;
+async function loadIntegrations(){
+  try{
+    const r = await fetch('/api/integrations'); const j = await r.json();
+    _integ = j;
+    integRender(j);
+  }catch(e){ console.error('integrations:', e); }
+}
+function integRender(j){
+  if(!document.getElementById('wh-table')) return;
+  document.getElementById('wh-events').innerHTML =
+    (j.categories||[]).map(c=>
+      '<label style="font-weight:400;margin-right:10px;display:inline-block;font-size:12px">'+
+      '<input type="checkbox" class="wh-cat" value="'+c+'"> '+(CAT_NAMES[c]||c)+'</label>').join('');
+  let rows = (j.webhooks||[]).map(w=>{
+    const s = w.status||{};
+    const ok = s.ok_n||0, fail = s.fail_n||0;
+    let last = '';
+    if(s.last_ok_ts) last = 'ок ' + new Date(s.last_ok_ts*1000).toLocaleTimeString('ru');
+    if(s.last_fail_ts && s.last_fail_ts >= (s.last_ok_ts||0)) last = 'ошибка: ' + (s.last_error||'');
+    return [w.name, w.url,
+      (w.events||[]).map(c=>CAT_NAMES[c]||c).join(', ')||'все',
+      w.has_secret ? 'есть (vault)' : 'нет — без подписи',
+      ok+' ок / '+fail+' ош.'+(last? ' · '+last : ''),
+      s.last_error||'—',
+      '<button onclick="whDel(\\''+w.name+'\\')" style="background:#233;color:#e05555;border:1px solid #e05555;border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer">удалить</button>'];
+  });
+  if(!rows.length) rows = [['—','нет webhook — добавьте выше','','','','','']];
+  anTable('wh-table', ['Имя','URL','Категории','Секрет','Доставки','Последнее',''], rows);
+  let stxt = '';
+  (j.webhooks||[]).forEach(w=>{
+    const s = w.status||{};
+    if(!s.ok_n && !s.fail_n) return;
+    stxt += '<div>[<b>'+w.name+'</b>] ок: '+(s.ok_n||0)+', ошибок: '+(s.fail_n||0);
+    if(s.last_ok_ts) stxt += '; последняя ок: '+new Date(s.last_ok_ts*1000).toLocaleString('ru');
+    if(s.last_error) stxt += '; <span style="color:#e05555">последняя ошибка: '+s.last_error+'</span>';
+    stxt += '</div>';
+  });
+  document.getElementById('wh-status').innerHTML = stxt || '<span style="color:#8fa1b8">доставок ещё не было</span>';
+  const tg = j.telegram||{};
+  document.getElementById('tg-enabled').checked = !!tg.enabled;
+  document.getElementById('tg-chat').value = tg.chat_id||'';
+  document.getElementById('tg-token').placeholder = tg.has_token? 'токен в vault (не показывается)' : 'токен бота (write-only)';
+  const ts = tg.status||{};
+  let tmsg = '';
+  if(ts.last_error) tmsg = '<span style="color:#e05555">ошибка: '+ts.last_error+'</span>';
+  else if(ts.ok_n) tmsg = 'доставлено: '+(ts.ok_n||0);
+  document.getElementById('tg-status').innerHTML = tmsg || 'не доставлял(а)';
+  document.getElementById('b24-state').textContent = (j.stubs&&j.stubs.bitrix24&&j.stubs.bitrix24.enabled)? 'вкл (config)' : 'выкл';
+  document.getElementById('onec-state').textContent = (j.stubs&&j.stubs.onec&&j.stubs.onec.enabled)? 'вкл (config)' : 'выкл';
+  if(!j.vault){
+    document.getElementById('wh-msg').textContent = 'vault выключен (KPP_VAULT=off): секреты/подписи недоступны, уведомления без HMAC';
+  }
+}
+async function whSave(){
+  const name = document.getElementById('wh-name').value.trim();
+  const url = document.getElementById('wh-url').value.trim();
+  const events = Array.from(document.querySelectorAll('.wh-cat:checked')).map(e=>e.value);
+  if(!name){ alert('имя webhook обязательно'); return; }
+  if(!/^https?:\/\//i.test(url)){ alert('URL должен начинаться с http:// или https://'); return; }
+  if(!confirm('Сохранить webhook «'+name+'» → '+url+'?')) return;
+  const secret = prompt('Секрет HMAC (пусто = без подписи; пишется в vault, дальше не показывается):')||'';
+  try{
+    const r = await fetch('/api/integrations/webhook', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name, url, events, secret})});
+    const j = await r.json();
+    if(!r.ok){ alert('Ошибка: '+(j.detail||r.status)); return; }
+    document.getElementById('wh-name').value=''; document.getElementById('wh-url').value='';
+    loadIntegrations(); loadCfg();
+  }catch(e){ alert('Ошибка: '+e); }
+}
+async function whDel(name){
+  if(!confirm('Удалить webhook «'+name+'»?')) return;
+  try{
+    const r = await fetch('/api/integrations/webhook?name='+encodeURIComponent(name), {method:'DELETE'});
+    const j = await r.json();
+    if(!r.ok){ alert('Ошибка: '+(j.detail||r.status)); return; }
+    loadIntegrations(); loadCfg();
+  }catch(e){ alert('Ошибка: '+e); }
+}
+async function whTest(){
+  let name = document.getElementById('wh-name').value.trim();
+  const whs = ((_integ&&_integ.webhooks)||[]);
+  if(!name && whs.length === 1) name = whs[0].name;
+  if(!name){ alert('введите имя webhook ('+whs.map(w=>w.name).join(', ')+')'); return; }
+  try{
+    const r = await fetch('/api/integrations/test', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name})});
+    const j = await r.json();
+    if(r.ok) document.getElementById('wh-msg').textContent = 'тестовое событие: '+(j.detail||JSON.stringify(j));
+    else document.getElementById('wh-msg').textContent = j.detail||String(r.status);
+    loadIntegrations();
+  }catch(e){ alert('Ошибка: '+e); }
+}
+async function tgSave(){
+  const token = document.getElementById('tg-token').value.trim();
+  if(token && !/^\d+:[\w-]{20,}$/.test(token)){ alert('токен не похож на токен бота (формат 123456:ABC-...)'); return; }
+  try{
+    const r = await fetch('/api/integrations/tg-token', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({token})});
+    const j = await r.json();
+    if(!r.ok){ alert('Ошибка: '+(j.detail||r.status)); return; }
+    const cfg = _cfg? JSON.parse(JSON.stringify(_cfg)) : {};
+    cfg.integrations = cfg.integrations||{};
+    cfg.integrations.telegram = {enabled: document.getElementById('tg-enabled').checked,
+      chat_id: document.getElementById('tg-chat').value.trim()};
+    const r2 = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(cfg)});
+    const j2 = await r2.json();
+    if(!r2.ok){ alert('Сохранить конфиг: '+(j2.detail||r2.status)); return; }
+    document.getElementById('tg-token').value='';
+    loadIntegrations();
+  }catch(e){ alert('Ошибка: '+e); }
 }
 // ----------------------------------------------------------------- токены (7.3)
 const TOK_SCOPES = ['read:crossings','read:analytics','read:vehicles','read:db','write:config','control:actuator','admin'];
@@ -2896,6 +3106,172 @@ def make_app(app: AppState) -> FastAPI:
         app.repo.add_event("lpr_dataset_deleted", actor="ui",
                            detail=name)
         return {"ok": True}
+
+    # ---- Faza 7.6: интеграции (webhooks out / telegram / заглушки) ----
+    @api.get("/api/integrations", dependencies=[Depends(_check_auth)])
+    def integrations_get():
+        cfg = app.current_config()
+        integ = cfg.get("integrations") or {}
+        whs = []
+        has_secrets = (app.vault is not None and app.vault.available)
+        for w in (integ.get("webhooks") or []):
+            if not isinstance(w, dict):
+                continue
+            nm = str(w.get("name") or "")
+            whs.append({
+                "name": nm,
+                "url": str(w.get("url") or ""),
+                "events": [e for e in (w.get("events") or [])
+                           if e in _CATEGORY_NAMES],
+                "has_secret": bool(has_secrets and nm and
+                                   app.vault.get(f"webhook:{nm}:secret")),
+            })
+        tg = integ.get("telegram") or {}
+        tg_tok = bool(has_secrets and app.vault.get("tg:bot_token"))
+        sts = app.webhooks.statuses()
+        out_whs = []
+        for w in whs:
+            d = dict(w)
+            d["status"] = sts.get(w["name"], {})
+            out_whs.append(d)
+        return {
+            "webhooks": out_whs,
+            "categories": list(_CATEGORY_NAMES),
+            "vault": has_secrets,
+            "telegram": {
+                "enabled": bool(tg.get("enabled")),
+                "chat_id": str(tg.get("chat_id") or ""),
+                "has_token": tg_tok,
+                "status": sts.get("tg-notifier", {}),
+            },
+            "stubs": {
+                "bitrix24": (integ.get("bitrix24") or {"enabled": False}),
+                "onec": (integ.get("onec") or {"enabled": False}),
+            },
+        }
+
+    async def _integ_cfg_set(mutate):
+        """Читает config, mutate(cfg), validate+disk+hot (apply_config)."""
+        cfg = app.current_config()
+        cfg.setdefault("integrations", {})
+        mutate(cfg)
+        ok, errors, extra = app.apply_config(cfg)
+        if not ok:
+            raise HTTPException(400, "\n".join(errors))
+        return extra
+
+    @api.post("/api/integrations/webhook",
+              dependencies=[Depends(_check_auth)])
+    async def integrations_wh_save(request: Request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(400, "body: объект")
+        name = str(body.get("name") or "").strip()
+        url = str(body.get("url") or "").strip()
+        events = [str(e) for e in (body.get("events") or [])
+                  if str(e) in _CATEGORY_NAMES]
+        secret = str(body.get("secret") or "")
+        if not (1 <= len(name) <= 64):
+            raise HTTPException(400, "name: 1-64 символа")
+        if not url.lower().startswith(("http://", "https://")):
+            raise HTTPException(400, "url: http(s)-URL")
+        # секрет → vault (write-only; пусто = не менять)
+        if secret:
+            if app.vault is None or not app.vault.available:
+                raise HTTPException(
+                    400, "vault выключен (KPP_VAULT=off) — подпись "
+                         "HMAC недоступна; секреты не принимаются")
+            app.vault.put(f"webhook:{name}:secret", secret)
+        elif name and app.vault is not None and app.vault.available:
+            # явное удаление секрета — поле clear_secret
+            if body.get("clear_secret"):
+                app.vault.delete(f"webhook:{name}:secret")
+
+        def _mutate(cfg):
+            integ = cfg.setdefault("integrations", {})
+            whs = [w for w in (integ.get("webhooks") or [])
+                   if isinstance(w, dict)
+                   and str(w.get("name") or "") != name]
+            whs.append({"name": name, "url": url, "events": events})
+            integ["webhooks"] = whs
+
+        extra = await _integ_cfg_set(_mutate)
+        app.repo.add_event("webhook_saved", actor="ui",
+                           detail=f"{name} (events: {', '.join(events) or '—'})")
+        return {"ok": True, **extra}
+
+    @api.delete("/api/integrations/webhook",
+                dependencies=[Depends(_check_auth)])
+    async def integrations_wh_delete(name: str):
+        cfg = app.current_config()
+        integ = cfg.get("integrations") or {}
+        whs = (integ.get("webhooks") or [])
+        if not any(isinstance(w, dict) and w.get("name") == name
+                   for w in whs):
+            raise HTTPException(404, f"webhook «{name}» не найден")
+        if app.vault is not None and app.vault.available:
+            app.vault.delete(f"webhook:{name}:secret")
+
+        def _mutate(c):
+            i = c.get("integrations")
+            if i and isinstance(i.get("webhooks"), list):
+                i["webhooks"] = [w for w in i["webhooks"]
+                                 if not (isinstance(w, dict)
+                                         and w.get("name") == name)]
+
+        extra = await _integ_cfg_set(_mutate)
+        app.repo.add_event("webhook_deleted", actor="ui", detail=name)
+        return {"ok": True, **extra}
+
+    @api.post("/api/integrations/test", dependencies=[Depends(_check_auth)])
+    async def integrations_test(request: Request):
+        body = await request.json()
+        name = str((body or {}).get("name") or "")
+        if not name:
+            raise HTTPException(400, "name: непустая строка")
+        res = app.webhooks.test_event(name)
+        return res
+
+    @api.post("/api/integrations/tg-token",
+              dependencies=[Depends(_check_auth)])
+    async def integrations_tg_token(request: Request):
+        """Токен Telegram-бота → vault (write-only). Пусто = не менять."""
+        body = await request.json()
+        token = str((body or {}).get("token") or "")
+        if not token:
+            if (body or {}).get("clear"):
+                if app.vault is not None and app.vault.available:
+                    app.vault.delete("tg:bot_token")
+                return {"ok": True, "has_token": False}
+            raise HTTPException(400, "token: непустая строка (или clear)")
+        if app.vault is None or not app.vault.available:
+            raise HTTPException(
+                400, "vault выключен (KPP_VAULT=off) — токен не хранится")
+        app.vault.put("tg:bot_token", token)
+        app.repo.add_event("tg_token_saved", actor="ui",
+                           detail="token в vault (значение не в аудите)")
+        return {"ok": True, "has_token": True}
+
+    # ---- Faza 7.6: ручное закрытие в-изита (orphan/in-progress) ----
+    @api.post("/api/visits/close", dependencies=[Depends(_check_auth)])
+    async def visits_close(request: Request):
+        body = await request.json()
+        if not isinstance(body, dict) or not body.get("confirm"):
+            raise HTTPException(400, "confirm: требуется подтверждение")
+        plate = str(body.get("plate") or "").strip().upper()
+        if not plate:
+            raise HTTPException(400, "plate: непустая строка")
+        v = app.repo.force_close_visit(plate, time.time(), "manual")
+        if v is None:
+            raise HTTPException(
+                404, "нет open/orphan-визита для этого номера")
+        app.repo.add_event(
+            "visit_closed_manual", cp=v.entry_cp or "", actor="ui",
+            plate=plate,
+            detail=f"visit#{v.id} закрыт вручную (был "
+                   f"{'orphan' if v.exit_cp == '' else 'open'})")
+        return {"ok": True, "plate": plate, "id": v.id,
+                "exit_ts": v.exit_ts}
 
     @api.post("/api/{cp}/{kind}", dependencies=[Depends(_check_auth)])
     async def manual(cp: str, kind: str, req: OpenReq):

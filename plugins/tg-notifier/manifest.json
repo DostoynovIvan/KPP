@@ -1,0 +1,8 @@
+{
+  "kind": "notifier",
+  "name": "Telegram Bot-уведомления (KPP tg-notifier)",
+  "version": "1.0",
+  "module": "notifier.py",
+  "notifier": "tg-notifier",
+  "deps": []
+}

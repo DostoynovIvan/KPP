@@ -546,16 +546,29 @@ def discover_plugins(root: str, cfg: Optional[dict] = None) -> list[dict]:
             sys.modules[mname] = modu
             spec.loader.exec_module(modu)
             reg = _registry_view()
-            if kind not in reg:
+            if kind in reg:
+                meta = reg[kind]
+                meta["builtin"] = False
+                meta["origin"] = entry["origin"]
+                entry["ok"] = True
+                log.info("plugin %s: драйвер «%s» v%s зарегистрирован",
+                         slug, kind, entry["version"] or "?")
+            elif kind == "notifier":
+                # Faza 7.6: плагин-уведомитель (register_notifier из
+                # kpp.webhooks) — не драйвер, проверка по notifier_registry
+                from .webhooks import notifier_registry
+                nn = str(man.get("notifier") or slug)
+                if nn not in notifier_registry():
+                    raise ValueError(
+                        f"плагин не зарегистрировал уведомитель «{nn}» "
+                        "(register_notifier из kpp.webhooks)")
+                entry["ok"] = True
+                log.info("plugin %s: уведомитель «%s» v%s зарегистрирован",
+                         slug, nn, entry["version"] or "?")
+            else:
                 raise ValueError(
                     f"плагин не зарегистрировал драйвер «{kind}» "
                     "(обёртка @driver из kpp.drivers)")
-            meta = reg[kind]
-            meta["builtin"] = False
-            meta["origin"] = entry["origin"]
-            entry["ok"] = True
-            log.info("plugin %s: драйвер «%s» v%s зарегистрирован",
-                     slug, kind, entry["version"] or "?")
         except Exception as e:  # noqa: BLE001 — изоляция
             entry["error"] = f"{type(e).__name__}: {e}"
             log.warning("plugin %s: не загружен — %s", slug, entry["error"])
