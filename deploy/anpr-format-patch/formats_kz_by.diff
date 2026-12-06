@@ -1,0 +1,45 @@
+--- a/anpr/postprocess/formats.py	2026-12-06 02:33:14.286348290 +0000
++++ b/anpr/postprocess/formats.py	2026-12-06 02:33:34.065937521 +0000
+@@ -151,6 +151,33 @@
+     return ParsedPlate("pt", f"{s[:2]}-{s[2:4]}-{s[4:]}", letters, digits)
+ 
+ 
++# --- Kazakhstan (since 2007): A123A -------------------------------------------
++# One letter + 3 digits + one letter (Cyrillic, transliterated upstream to Latin).
++
++_KZ = re.compile(r"(?P<a>[A-Z])(?P<n>\d{3})(?P<b>[A-Z])")
++
++
++def _parse_kz(text: str) -> ParsedPlate | None:
++    m = _KZ.fullmatch(_clean(text))
++    if m is None:
++        return None
++    return ParsedPlate("kz", f"{m['a']}{m['n']}{m['b']}", m["a"] + m["b"], m["n"])
++
++
++# --- Belarus (since 2014): 1234AA / 1234AAA ------------------------------------
++# 4 digits + 2 or 3 letters. NB: a 3-letter read can also fit Spain (DDDDLLL);
++# put "by" before "es" in ANPR_PLATE_FORMATS when both are enabled.
++
++_BY = re.compile(r"(?P<n>\d{4})(?P<l>[A-Z]{2,3})")
++
++
++def _parse_by(text: str) -> ParsedPlate | None:
++    m = _BY.fullmatch(_clean(text))
++    if m is None:
++        return None
++    return ParsedPlate("by", f"{m['n']}{m['l']}", m["l"], m["n"])
++
++
+ # --- Russia: A123BC196 (2018+), A123BC196 (3-цифровые коды), A123BC19R (такси) ---
+ 
+ _RU = re.compile(r"(?P<a>[A-Z])(?P<n>\d{3})(?P<b>[A-Z]{2})(?P<region>\d{2,3})(?P<suffix>[A-Z]?)")
+@@ -203,6 +230,8 @@
+         PlateFormat("be", "Belgium", _parse_be, _fixed("DLLLDDD")),
+         PlateFormat("pt", "Portugal", _parse_pt, _fixed(*_PT_SHAPES)),
+         PlateFormat("ru", "Russia", _parse_ru, _ru_candidates),
++        PlateFormat("kz", "Kazakhstan", _parse_kz, _fixed("LDDDL")),
++        PlateFormat("by", "Belarus", _parse_by, _fixed("DDDDLL", "DDDDLLL")),
+     )
+ }
+ 
