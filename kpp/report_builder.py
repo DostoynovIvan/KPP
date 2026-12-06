@@ -18,7 +18,17 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+from .analytics import CONF_BINS, classify
+
 CP_NAMES = {"entry": "Въезд (.60)", "exit": "Выезд (.64)", "": ""}
+
+
+def conf_bin(conf: float) -> str:
+    """Бин confidence (совпадает с analytics.m4_quality)."""
+    for label, lo, hi in CONF_BINS:
+        if lo <= conf < hi:
+            return label
+    return "≥0.9"
 
 
 def _fmt_ts(ts: Optional[float]) -> str:
@@ -43,7 +53,8 @@ def query_events(repo, f: ReportFilter) -> list[dict]:
                                 in_db=f.in_db, limit=f.limit)
     return [{"ts": c.ts, "ts_ms": int(c.ts * 1000), "cp": c.cp,
              "plate": c.plate, "in_db": c.in_db, "driver": c.driver,
-             "confidence": c.conf, "source": c.source, "di": c.di}
+             "confidence": c.conf, "source": c.source, "di": c.di,
+             "conf_bin": conf_bin(c.conf), "format": classify(c.plate)}
             for c in rows]
 
 
@@ -83,7 +94,7 @@ def summarize(events: list[dict]) -> dict:
 
 # --------------------------------------------------------------------------- writers
 def write_docx(rd_sum: dict, f: ReportFilter, out: str,
-               top_n: int = 30):
+               top_n: int = 30, a: Optional[dict] = None):
     from docx import Document
     doc = Document()
     doc.add_heading(rd_sum_title(rd_sum, f), level=0)
@@ -96,11 +107,61 @@ def write_docx(rd_sum: dict, f: ReportFilter, out: str,
                 [["Номер", "Поездок", "Статус", "Водитель/орг", "Последний"]]
                 + [[c["plate"], c["n"],
                     "в базе" if c["known"] else "НЕ в базе",
-                    c["driver"], _fmt_ts(c["last"] * 1000)]
+                    c["driver"], _fmt_ts(c["last"])]
                    for c in sorted(rd_sum["cars"].values(),
                                    key=lambda x: -x["n"])[:top_n]])
+    _docx_analytics(doc, a)
     doc.save(out)
     return out
+
+
+def _docx_analytics(doc, a: Optional[dict]):
+    """Фаза 5: новые разделы (метрики 1–8) — при a (analytics-словарь)."""
+    if not a:
+        return
+    m1, m4, m5 = a["m1_flows"], a["m4_quality"], a["m5_stays"]
+    m6, m7, m8 = a["m6_passes"], a["m7_incidents"], a["m8_di"]
+    _docx_table(doc, "Часы (въезд/выезд)",
+                [["Час", "Въезд", "Выезд"]]
+                + [[h, s["entry"], s["exit"]]
+                   for h, s in sorted(m1["by_hour"].items())])
+    _docx_table(doc, "Качество распознавания",
+                [["Показатель", "Значение"]]
+                + [["Недочиты (пустой номер)",
+                    f"{m4['no_plate']} ({m4['no_plate_pct']}%)"],
+                   ["conf " + " / ".join(b[0] for b in CONF_BINS),
+                    " / ".join(str(m4["conf_bins"][b[0]]) for b in CONF_BINS)],
+                   ["Форматы",
+                    ", ".join(f"{k}: {v}" for k, v in sorted(m4["formats"].items()))]])
+    _docx_table(doc, "Пребывание",
+                [["Показатель", "Значение"]]
+                + [["Закрытых визитов", m5["closed"]],
+                   ["Медиана, мин", f"{m5['median_s'] / 60.0:.0f}"],
+                   ["Средняя, мин", f"{m5['mean_s'] / 60.0:.0f}"],
+                   ["Максимум, ч", f"{m5['max_s'] / 3600.0:.1f}"],
+                   ["Сейчас на площадке (occupancy)", m5["occupancy"]]])
+    _docx_table(doc, "Пропуски (гостевые)",
+                [["Показатель", "Значение"]]
+                + [["Выдано за период", m6["issued"]],
+                   ["Использованы", m6["used"]],
+                   ["Активных сейчас", m6["active"]],
+                   ["Просроченные без проезда", m6["expired_unused"]]])
+    _docx_table(doc, "Инциденты",
+                [["Вид", "Кол-во"]]
+                + [[k, v] for k, v in sorted(m7["by_kind"].items())]
+                + [["Всего", m7["total"]]])
+    _docx_table(doc, "Инциденты (последние)",
+                [["Время", "Вид", "CP", "Номер", "Детали"]]
+                + [[_fmt_ts(x["ts"]), x["kind"], x["cp"], x["plate"], x["detail"]]
+                   for x in m7["last"]])
+    _docx_table(doc, "DI-диагностика",
+                [["Показатель", "Значение"]]
+                + [["Замыканий DI0–3 за период", m8["closes_total"]],
+                   ["По входам",
+                    ", ".join(f"DI{k}: {v}" for k, v in sorted(m8["closes_by_di"].items()))],
+                   ["Сработок без проезда (ложные?)", m8.get("false_triggers_n", 0)],
+                   ["Светофор 24ч",
+                    ", ".join(f"DI{k}:{'●' if v else '○'}" for k, v in sorted(m8["traffic_light"].items()))]])
 
 
 def rd_sum_title(rd_sum: dict, f: ReportFilter) -> str:
@@ -135,7 +196,8 @@ def _docx_table(doc, title, rows):
             cells[i].text = str(x)
 
 
-def write_pdf(rd_sum: dict, f: ReportFilter, out: str, top_n: int = 30):
+def write_pdf(rd_sum: dict, f: ReportFilter, out: str, top_n: int = 30,
+              a: Optional[dict] = None):
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -188,14 +250,60 @@ def write_pdf(rd_sum: dict, f: ReportFilter, out: str, top_n: int = 30):
     els.append(Paragraph("Топ машин", bold))
     els.append(tbl([["Номер", "Поездок", "Статус", "Водитель/орг", "Последний"]]
                    + [[c["plate"], c["n"], "в базе" if c["known"] else "НЕ в базе",
-                       c["driver"], _fmt_ts(c["last"] * 1000)]
+                       c["driver"], _fmt_ts(c["last"])]
                       for c in sorted(rd_sum["cars"].values(),
                                       key=lambda x: -x["n"])[:top_n]]))
+    _pdf_analytics(els, a, tbl, body, bold)
     doc.build(els)
     return out
 
 
-def write_xlsx(rd_sum: dict, f: ReportFilter, out: str):
+def _pdf_analytics(els, a: Optional[dict], tbl, body, bold):
+    """Фаза 5: секции метрик 1–8 (xlsx/docx — те же данные)."""
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, Spacer
+    if not a:
+        return
+    m1, m4, m5 = a["m1_flows"], a["m4_quality"], a["m5_stays"]
+    m6, m7, m8 = a["m6_passes"], a["m7_incidents"], a["m8_di"]
+    els.append(Spacer(1, 2 * mm))
+    els.append(Paragraph("Часы (въезд/выезд)", bold))
+    els.append(tbl([["Час", "Въезд", "Выезд"]]
+                   + [[h, s["entry"], s["exit"]]
+                      for h, s in sorted(m1["by_hour"].items())]))
+    els.append(Spacer(1, 2 * mm))
+    els.append(Paragraph("Качество / пребывание / пропуски", bold))
+    els.append(tbl([
+        ["Недочиты", f"{m4['no_plate']} ({m4['no_plate_pct']}%)"],
+        ["conf-бины",
+         ", ".join(f"{b[0]}: {m4['conf_bins'][b[0]]}" for b in CONF_BINS)],
+        ["Форматы",
+         ", ".join(f"{k}: {v}" for k, v in sorted(m4["formats"].items()))],
+        ["Визиты: закрыто/медиана(мин)/макс(ч)",
+         f"{m5['closed']} / {m5['median_s'] / 60.0:.0f} / {m5['max_s'] / 3600.0:.1f}"],
+        ["Сейчас на площадке", m5["occupancy"]],
+        ["Пропуски: выдано/использованы/активные/просроченные",
+         f"{m6['issued']} / {m6['used']} / {m6['active']} / {m6['expired_unused']}"],
+    ]))
+    els.append(Spacer(1, 2 * mm))
+    els.append(Paragraph("Инциденты", bold))
+    els.append(tbl([["Вид", "Кол-во"]]
+                   + [[k, v] for k, v in sorted(m7["by_kind"].items())]
+                   + [["Всего", m7["total"]]]))
+    els.append(Spacer(1, 2 * mm))
+    els.append(Paragraph("DI-диагностика", bold))
+    els.append(tbl([
+        ["Замыканий DI0–3", m8["closes_total"]],
+        ["По входам",
+         ", ".join(f"DI{k}: {v}" for k, v in sorted(m8["closes_by_di"].items()))],
+        ["Сработок без проезда (ложные?)", m8.get("false_triggers_n", 0)],
+        ["Светофор 24ч",
+         ", ".join(f"DI{k}:{'●' if v else '○'}" for k, v in sorted(m8["traffic_light"].items()))],
+    ]))
+
+
+def write_xlsx(rd_sum: dict, f: ReportFilter, out: str,
+               a: Optional[dict] = None):
     from openpyxl import Workbook
     from openpyxl.styles import Font
     wb = Workbook()
@@ -214,48 +322,114 @@ def write_xlsx(rd_sum: dict, f: ReportFilter, out: str):
         c.font = Font(bold=True)
     for c in sorted(rd_sum["cars"].values(), key=lambda x: -x["n"]):
         ws2.append([c["plate"], c["n"], "в базе" if c["known"] else "НЕ в базе",
-                    c["driver"], _fmt_ts(c["last"] * 1000)])
+                    c["driver"], _fmt_ts(c["last"])])
     ws3 = wb.create_sheet("Дни")
     ws3.append(["Дата", "Событий", "В базе", "Не в базе"])
     for c in ws3[1]:
         c.font = Font(bold=True)
     for d, s in sorted(rd_sum["by_day"].items()):
         ws3.append([d, s["total"], s["known"], s["total"] - s["known"]])
+    _xlsx_analytics(wb, a)
     wb.save(out)
     return out
+
+
+def _xlsx_sheet(wb, title, header, rows):
+    from openpyxl.styles import Font
+    ws = wb.create_sheet(title)
+    ws.append(header)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    for r in rows:
+        ws.append(r)
+    return ws
+
+
+def _xlsx_analytics(wb, a: Optional[dict]):
+    """Фаза 5: листы Часы / Инциденты / DI / Пропуски (+ качество, пребывание)."""
+    if not a:
+        return
+    m1, m4, m5 = a["m1_flows"], a["m4_quality"], a["m5_stays"]
+    m6, m7, m8 = a["m6_passes"], a["m7_incidents"], a["m8_di"]
+    _xlsx_sheet(wb, "Часы", ["Час", "Въезд", "Выезд"],
+                [[h, s["entry"], s["exit"]]
+                 for h, s in sorted(m1["by_hour"].items())])
+    _xlsx_sheet(wb, "Качество", ["Показатель", "Значение"],
+                [["Недочиты", f"{m4['no_plate']} ({m4['no_plate_pct']}%)"],
+                 ["conf-бины",
+                  ", ".join(f"{b[0]}: {m4['conf_bins'][b[0]]}" for b in CONF_BINS)],
+                 ["Форматы",
+                  ", ".join(f"{k}: {v}" for k, v in sorted(m4["formats"].items()))]])
+    _xlsx_sheet(wb, "Пребывание", ["Показатель", "Значение"],
+                [["Закрытых визитов", m5["closed"]],
+                 ["Медиана, мин", f"{m5['median_s'] / 60.0:.0f}"],
+                 ["Средняя, мин", f"{m5['mean_s'] / 60.0:.0f}"],
+                 ["Максимум, ч", f"{m5['max_s'] / 3600.0:.1f}"],
+                 ["Сейчас на площадке (occupancy)", m5["occupancy"]],
+                 ["Кто на площадке",
+                  ", ".join(v["plate"] for v in m5["on_site"]) or "—"]])
+    _xlsx_sheet(wb, "Пропуски", ["Показатель", "Значение"],
+                [["Выдано за период", m6["issued"]],
+                 ["Использованы", m6["used"]],
+                 ["Активных сейчас", m6["active"]],
+                 ["Просроченные без проезда", m6["expired_unused"]]])
+    _xlsx_sheet(wb, "Инциденты", ["Вид", "Кол-во"],
+                [[k, v] for k, v in sorted(m7["by_kind"].items())]
+                + [["Всего", m7["total"]]])
+    _xlsx_sheet(wb, "Инциденты последние",
+                ["Время", "Вид", "CP", "Номер", "Детали"],
+                [[_fmt_ts(x["ts"]), x["kind"], x["cp"], x["plate"], x["detail"]]
+                 for x in m7["last"]])
+    _xlsx_sheet(wb, "DI", ["Показатель", "Значение"],
+                [["Замыканий DI0–3 за период", m8["closes_total"]],
+                 ["По входам",
+                  ", ".join(f"DI{k}: {v}" for k, v in sorted(m8["closes_by_di"].items()))],
+                 ["По дням",
+                  ", ".join(f"{d}: {v}" for d, v in sorted(m8["closes_by_day"].items())) or "—"],
+                 ["Сработок без проезда (ложные?)", m8.get("false_triggers_n", 0)],
+                 ["Светофор 24ч",
+                  ", ".join(f"DI{k}:{'●' if v else '○'}" for k, v in sorted(m8["traffic_light"].items()))]])
 
 
 def write_csv(events: list[dict], f: ReportFilter, out: str):
     with open(out, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["id", "time", "camera (cp)", "plate", "in_db", "direction",
-                    "confidence", "driver"])
+        w.writerow(["time", "camera (cp)", "plate", "in_db",
+                    "confidence", "conf_bin", "format", "driver", "source"])
         for e in sorted(events, key=lambda x: x["ts_ms"]):
-            w.writerow([e["id"], _fmt_ts(e["ts_ms"]),
+            w.writerow([_fmt_ts(e["ts_ms"] / 1000.0),
                         CP_NAMES.get(e["cp"], e["cp"]), e["plate"],
-                        1 if e["in_db"] else 0, e["direction"],
-                        f"{e['confidence']:.3f}", e["driver"]])
+                        1 if e["in_db"] else 0,
+                        f"{e['confidence']:.3f}", e["conf_bin"], e["format"],
+                        e["driver"], e["source"]])
     return out
 
 
 def build(repo, f: ReportFilter, out_dir: str,
           fmts: Optional[list] = None) -> dict:
-    """Собирает и пишет отчёт. fmts: подмножество docx|pdf|xlsx|csv."""
+    """Собирает и пишет отчёт. fmts: подмножество docx|pdf|xlsx|csv.
+
+    Фаза 5: новые разделы (метрики 1–8) считаются из analytics() и
+    попадают в xlsx/docx/pdf; CSV — полный экспорт проездов (+conf_bin/format).
+    """
     fmts = fmts or ["docx", "pdf", "xlsx"]
     os.makedirs(out_dir, exist_ok=True)
     events = query_events(repo, f)
     s = summarize(events)
+    from .analytics import analytics
+    a = analytics(repo, f.t0, f.t1, cp=f.cp, in_db=f.in_db)
     stamp = time.strftime("%Y-%m-%d_%H%M", time.localtime(f.t1))
     vc = "all" if f.cp is None else f"cp{f.cp}"
     base = f"kpp_{vc}_{stamp}"
     out = {}
     if "docx" in fmts:
-        out["docx"] = write_docx(s, f, os.path.join(out_dir, base + ".docx"))
+        out["docx"] = write_docx(s, f, os.path.join(out_dir, base + ".docx"), a=a)
     if "pdf" in fmts:
-        out["pdf"] = write_pdf(s, f, os.path.join(out_dir, base + ".pdf"))
+        out["pdf"] = write_pdf(s, f, os.path.join(out_dir, base + ".pdf"), a=a)
     if "xlsx" in fmts:
-        out["xlsx"] = write_xlsx(s, f, os.path.join(out_dir, base + ".xlsx"))
+        out["xlsx"] = write_xlsx(s, f, os.path.join(out_dir, base + ".xlsx"), a=a)
     if "csv" in fmts:
         out["csv"] = write_csv(events, f, os.path.join(out_dir, base + ".csv"))
     out["summary"] = s
+    out["analytics"] = a
     return out

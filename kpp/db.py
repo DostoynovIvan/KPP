@@ -278,6 +278,12 @@ class InMemoryRepo:
     def recent_di_events(self, n: int = 200) -> list[DiEvent]:
         return list(reversed(self._di_events[-int(n):]))
 
+    def di_events_between(self, t0: float, t1: float,
+                          limit: int = 20000) -> list[DiEvent]:
+        """DI-события за период (фаза 5, аналитика; read-only)."""
+        out = [e for e in self._di_events if t0 <= e.ts < t1]
+        return out[-int(limit):]
+
 
 class FirebirdRepo:
     """Одно соединение на операцию (паттерн shlagbaum lamps_poll — проверен)."""
@@ -609,4 +615,19 @@ class FirebirdRepo:
             for (eid, ts, di, st) in cur.fetchall():
                 out.append(DiEvent(ts=(ts or 0) / 1000.0, di=int(di),
                                    state=1 if st else 0, id=eid))
+        return out
+
+    def di_events_between(self, t0: float, t1: float,
+                          limit: int = 20000) -> list[DiEvent]:
+        """DI-события за период (фаза 5, аналитика; read-only select)."""
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "select first %d ID, TS, DI, STATE from KPP_DI_EVENTS "
+                "where TS >= ? and TS < ? order by TS" % int(limit),
+                [int(t0 * 1000), int(t1 * 1000)])
+            out = []
+            for (eid, ts, di, st) in cur.fetchall():
+                out.append(DiEvent(ts=(ts or 0) / 1000.0, di=int(di),
+                                   state=1 if st else 0, id=eid or 0))
         return out

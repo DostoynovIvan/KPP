@@ -15,6 +15,8 @@ Safe Value — hands-off (гарантировано валидатором).
 
 ## ФАЗА 2 — тест-харнес + OSD-маска + KZ/BY + git-страховка (быстрые, низкий риск)
 
+**Статус: done 2026-12-05** (коммиты итерации: 4, фидер активен, маска работает — подтверждено И. 05.12)
+
 ### Шаги
 1. **Тест-харнес** (первым, до фич):
    - `tests/fakes.py`: FakeModbus, DISimulator, LPRInjector,
@@ -61,6 +63,8 @@ Safe Value — hands-off (гарантировано валидатором).
 
 ## ФАЗА 3 — меню настроек (полное)
 
+**Статус: done 2026-12-06** (коммит 955f219; config v2 с cameras/checkpoints, hot-reload, бэкап+откат — подтверждено И. 06.12)
+
 ### Шаги
 1. `kpp/config_schema.py`: валидатор config v2 (design.md §2), включая
    hands-off (DI4–5, R4–5 запрещены), секреты не в ошибках.
@@ -94,6 +98,8 @@ Safe Value — hands-off (гарантировано валидатором).
       shadow (частота снапов меняется) без рестарта.
 
 ## ФАЗА 4 — логика проезда по фото-датчикам (DI0–3)
+
+**Статус: done 2026-12-06** (коммит f6e296f; dry-режим, live-статус-кво crossings_source=shadow — подтверждено И. 06.12)
 
 ### Шаги
 1. `kpp/events.py`: CPCfg + новые флаги (auto_open per-cp, open_on,
@@ -130,6 +136,8 @@ Safe Value — hands-off (гарантировано валидатором).
       KPP_CROSSINGS (source="di:*") и визиты; watchdog-проба на живом.
 
 ## ФАЗА 5 — аналитика
+
+**Статус: done 2026-12-06** (analytics.py метрики 1–8, report_builder xlsx/csv/docx/pdf, вкладка «Аналитика» + GET /api/analytics; unit 174 passed, e2e 18 passed; реальный 7-дневный отчёт kpp/reports/)
 
 ### Шаги
 1. `kpp/analytics.py`: метрики 1–8 (design.md §4) — чистые функции

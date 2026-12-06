@@ -16,7 +16,7 @@ import uuid
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from .cameras import FrameSource
@@ -364,6 +364,7 @@ HTML = """<!doctype html>
  <div class="tab" onclick="showTab(2)">Проезды</div>
  <div class="tab" onclick="showTab(3)">DI</div>
  <div class="tab" onclick="showTab(4)">Настройки</div>
+ <div class="tab" onclick="showTab(5)">Аналитика</div>
 </div>
 
 <div id="tab0">
@@ -550,12 +551,53 @@ HTML = """<!doctype html>
 </div>
 </div>
 
+<div id="tab5" class="hidden">
+ <div class="card">
+  <h3 style="margin:0 0 8px">Аналитика (KPP_CROSSINGS / KPP_VISITS / KPP_CARS / KPP_EVENTS / KPP_DI_EVENTS)</h3>
+  <div class="btns" style="margin-top:0">
+   <span>Период</span>
+   <select id="an-period"><option value="1">1 день</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select>
+   <span>Камера</span>
+   <select id="an-cp"><option value="all">обе</option><option value="entry">въезд</option><option value="exit">выезд</option></select>
+   <span>База</span>
+   <select id="an-indb"><option value="all">все</option><option value="known">известные</option><option value="unknown">неизвестные</option></select>
+   <button onclick="loadAnalytics()" style="background:#233;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 10px;cursor:pointer">Обновить</button>
+   <span style="flex:1"></span>
+   <span>Экспорт</span>
+   <button onclick="anExport('xlsx')" style="background:#233;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 10px;cursor:pointer">xlsx</button>
+   <button onclick="anExport('csv')" style="background:#233;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 10px;cursor:pointer">csv</button>
+   <button onclick="anExport('pdf')" style="background:#233;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 10px;cursor:pointer">pdf</button>
+   <button onclick="anExport('docx')" style="background:#233;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 10px;cursor:pointer">docx</button>
+  </div>
+  <div id="an-status" class="lamp-txt bad" style="margin-top:6px">…</div>
+ </div>
+ <div class="grid">
+  <div class="card" style="text-align:center"><div style="font-size:12px;color:#8fa1b8">Проездов</div><div id="an-total" style="font-size:26px;font-weight:700">—</div></div>
+  <div class="card" style="text-align:center"><div style="font-size:12px;color:#8fa1b8">В базе</div><div id="an-known" style="font-size:26px;font-weight:700">—</div></div>
+  <div class="card" style="text-align:center"><div style="font-size:12px;color:#8fa1b8">На площадке сейчас</div><div id="an-occ" style="font-size:26px;font-weight:700">—</div></div>
+  <div class="card" style="text-align:center"><div style="font-size:12px;color:#8fa1b8">Недочиты</div><div id="an-nopl" style="font-size:26px;font-weight:700">—</div></div>
+ </div>
+ <div class="grid">
+  <div class="card"><h3 style="margin:0 0 6px">Проезды по часам (въезд/выезд)</h3><div id="an-chart-hour"></div></div>
+  <div class="card"><h3 style="margin:0 0 6px">Проезды по дням</h3><div id="an-chart-day"></div></div>
+ </div>
+ <div class="grid">
+  <div class="card"><h3 style="margin:0 0 6px">Топ номера</h3><table id="an-top"></table></div>
+  <div class="card"><h3 style="margin:0 0 6px">Топ неизвестных (без пропуска)</h3><table id="an-unk"></table></div>
+ </div>
+ <div class="grid">
+  <div class="card"><h3 style="margin:0 0 6px">Инциденты</h3><div id="an-inc-sum" style="font-size:13px;margin-bottom:6px"></div><table id="an-inc"></table></div>
+  <div class="card"><h3 style="margin:0 0 6px">DI-диагностика</h3><table id="an-di"></table></div>
+ </div>
+</div>
+
 <script>
 function showTab(n){
   document.querySelectorAll('.tabs .tab').forEach((t,i)=>t.classList.toggle('on', i===n));
-  for(let i=0;i<5;i++) document.getElementById('tab'+i).classList.toggle('hidden', i!==n);
+  for(let i=0;i<6;i++) document.getElementById('tab'+i).classList.toggle('hidden', i!==n);
   if(n===3) loadDi();
   if(n===4) loadCfg();
+  if(n===5) loadAnalytics();
 }
 async function act(cp, kind){
   const r = await fetch('/api/'+cp+'/'+kind, {method:'POST', headers:{'Content-Type':'application/json'},
@@ -735,6 +777,90 @@ async function loadDi(){
       tb.appendChild(tr);
     }
   } catch(e){ console.error(e); }
+}
+// ------------------------------------------------------------ аналитика (фаза 5)
+function anBarChart(elId, labels, series, colors, title) {
+  // inline SVG, без внешних JS: series = [{name, values[]}], colors[i]
+  const el = document.getElementById(elId);
+  const W = 560, H = 180, pad = 24, bw = Math.max(2, (W - 2 * pad) / labels.length);
+  const maxV = Math.max(1, ...series.flatMap(s => s.values));
+  let s = '<svg viewBox="0 0 '+W+' '+H+'" style="width:100%;height:auto" xmlns="http://www.w3.org/2000/svg">';
+  for (let i = 0; i < labels.length; i++) {
+    const x0 = pad + i * bw;
+    series.forEach((sr, si) => {
+      const v = sr.values[i] || 0;
+      const h = (H - 2 * pad) * v / maxV;
+      const x = x0 + si * (bw / series.length) + 0.5;
+      const w = bw / series.length - 1;
+      s += '<rect x="'+x.toFixed(1)+'" y="'+(H - pad - h).toFixed(1)+'" width="'+w.toFixed(1)+'" height="'+h.toFixed(1)+'" fill="'+colors[si]+'"><title>'+labels[i]+' · '+sr.name+': '+v+'</title></rect>';
+    });
+    if (labels.length <= 31 || i % 2 === 0) {
+      s += '<text x="'+(x0 + bw / 2).toFixed(1)+'" y="'+(H - pad + 12)+'" font-size="9" fill="#8fa1b8" text-anchor="middle">'+labels[i]+'</text>';
+    }
+  }
+  s += '</svg>';
+  s += '<div style="font-size:11px;color:#8fa1b8;margin-top:2px">' +
+    series.map((sr, si) => '<span style="color:'+colors[si]+'">▪</span> '+sr.name).join('  ') + '</div>';
+  el.innerHTML = s;
+}
+function anTable(elId, header, rows) {
+  const el = document.getElementById(elId);
+  el.innerHTML = '<tr>' + header.map(h => '<th>'+h+'</th>').join('') + '</tr>' +
+    rows.map(r => '<tr>' + r.map(c => '<td>'+c+'</td>').join('') + '</tr>').join('');
+}
+async function loadAnalytics(){
+  const st = document.getElementById('an-status');
+  st.textContent = 'загрузка…'; st.className = 'lamp-txt bad';
+  try {
+    const days = document.getElementById('an-period').value;
+    const cp = document.getElementById('an-cp').value;
+    const indb = document.getElementById('an-indb').value;
+    const r = await fetch('/api/analytics?days='+days+'&cp='+cp+'&in_db='+indb);
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const j = await r.json();
+    const m1 = j.m1_flows, m2 = j.m2_known_unknown, m4 = j.m4_quality;
+    document.getElementById('an-total').textContent = m1.total;
+    document.getElementById('an-known').textContent = m2.known + ' (' + m2.known_pct + '%)';
+    document.getElementById('an-occ').textContent = j.m5_stays.occupancy;
+    document.getElementById('an-nopl').textContent = m4.no_plate + ' (' + m4.no_plate_pct + '%)';
+    const hours = Object.keys(m1.by_hour).map(Number).sort((a,b)=>a-b);
+    anBarChart('an-chart-hour', hours,
+      [{name:'въезд', values: hours.map(h=>m1.by_hour[h].entry)},
+       {name:'выезд', values: hours.map(h=>m1.by_hour[h].exit)}],
+      ['#3a7d44', '#a3402f']);
+    const days_ = Object.keys(m1.by_day);
+    anBarChart('an-chart-day', days_.map(d=>d.slice(0,5)),
+      [{name:'проезды', values: days_.map(d=>m1.by_day[d].entry + m1.by_day[d].exit)}],
+      ['#3a6ea5']);
+    anTable('an-top', ['Номер','Поездок','Статус','Водитель'],
+      (j.m3_top_plates||[]).map(c=>[c.plate, c.n, c.in_db?'в базе':'НЕ в базе', c.driver||'—']));
+    anTable('an-unk', ['Номер','Поездок','Последний'],
+      (m2.top_unknown||[]).map(c=>[c.plate, c.n, new Date(c.last*1000).toLocaleString('ru')]));
+    const m7 = j.m7_incidents;
+    document.getElementById('an-inc-sum').textContent =
+      'Всего: ' + m7.total + ' · ' +
+      Object.entries(m7.by_kind).filter(([k,v])=>v).map(([k,v])=>k+': '+v).join(', ') || 'инцидентов нет';
+    anTable('an-inc', ['Время','Вид','CP','Номер','Детали'],
+      (m7.last||[]).slice().reverse().map(x=>[new Date(x.ts*1000).toLocaleString('ru'), x.kind, x.cp||'—', x.plate||'—', x.detail||'']));
+    const m8 = j.m8_di;
+    const tl = Object.entries(m8.traffic_light).map(([k,v])=> 'DI'+k+': '+(v?'●':'○')).join('  ');
+    anTable('an-di', ['Показатель','Значение'],
+      [['Замыканий DI0–3 за период', m8.closes_total],
+       ['По входам', Object.entries(m8.closes_by_di).map(([k,v])=>'DI'+k+': '+v).join(', ')],
+       ['Сработок без проезда (ложные?)', m8.false_triggers_n],
+       ['Светофор 24ч', tl]]);
+    st.textContent = 'обновлено ' + new Date().toLocaleTimeString('ru') +
+      ' · период: ' + days + ' дн' + (cp!=='all'?' · cp='+cp:'') + (indb!=='all'?' · '+indb:'');
+    st.className = 'lamp-txt ok';
+  } catch(e) {
+    st.textContent = 'ошибка: ' + e.message; st.className = 'lamp-txt bad';
+  }
+}
+function anExport(fmt){
+  const days = document.getElementById('an-period').value;
+  const cp = document.getElementById('an-cp').value;
+  const indb = document.getElementById('an-indb').value;
+  window.open('/api/analytics/export?fmt='+fmt+'&days='+days+'&cp='+cp+'&in_db='+indb, '_blank');
 }
 // ------------------------------------------------------------ настройки (v2)
 const FMTS = ["ru","kz","by","de","fr","it","es","be","pt","tr"];
@@ -1081,6 +1207,48 @@ def make_app(app: AppState) -> FastAPI:
         for e in app.repo.recent_di_events(limit):
             out.append({"ts": e.ts, "di": e.di, "state": e.state})
         return out
+
+    # ---- аналитика (фаза 5): агрегаты + экспорт
+    @api.get("/api/analytics", dependencies=[Depends(_check_auth)])
+    def analytics(days: float = 7, cp: str = "all", in_db: str = "all",
+                  top_n: int = 10):
+        from .analytics import analytics as _an
+        days = min(max(float(days), 0.25), 92)
+        if cp not in ("all", "entry", "exit"):
+            cp = "all"
+        if in_db not in ("all", "known", "unknown"):
+            in_db = "all"
+        t1 = time.time()
+        return _an(app.repo, t1 - days * 86400, t1,
+                   cp=None if cp == "all" else cp,
+                   in_db=None if in_db == "all" else in_db,
+                   top_n=min(int(top_n), 50), now=t1)
+
+    @api.get("/api/analytics/export", dependencies=[Depends(_check_auth)])
+    def analytics_export(fmt: str = "xlsx", days: float = 7, cp: str = "all",
+                         in_db: str = "all"):
+        import tempfile
+        from .report_builder import ReportFilter, build
+        if fmt not in ("xlsx", "csv", "pdf", "docx"):
+            raise HTTPException(400, "fmt: xlsx|csv|pdf|docx")
+        days = min(max(float(days), 0.25), 92)
+        if cp not in ("all", "entry", "exit"):
+            cp = "all"
+        if in_db not in ("all", "known", "unknown"):
+            in_db = "all"
+        t1 = time.time()
+        f = ReportFilter(t0=t1 - days * 86400, t1=t1,
+                         cp=None if cp == "all" else cp,
+                         in_db=None if in_db == "all" else in_db,
+                         title="Аналитика КПП")
+        td = tempfile.mkdtemp(prefix="kpp-an-")
+        out = build(app.repo, f, td, fmts=[fmt])
+        p = out[fmt]
+        types = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                 "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                 "pdf": "application/pdf", "csv": "text/csv"}
+        return FileResponse(p, media_type=types[fmt],
+                            filename=os.path.basename(p))
 
     @api.get("/api/state", dependencies=[Depends(_check_auth)])
     def state():

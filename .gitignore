@@ -16,3 +16,7 @@ anpr-web/
 .env
 tests/report-*.txt
 shadow/snaps/
+
+# бэкапы конфигов (могут содержать секреты) — только на диске 0600
+config.json.bak*
+config.example.json.bak*
