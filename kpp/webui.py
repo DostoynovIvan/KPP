@@ -1812,6 +1812,7 @@ function renderCfgV3(cfg){
     else if(Array.isArray(v)) el.value = v.join(', ');
     else if(v!=null) el.value = v;
   }
+  window._cfgRev = (window._cfgRev||0)+1;  // rev. рендера (tесты ждут стабильной формы)
 }
 function cpAddCp(){
   _cfg.checkpoints = _cfg.checkpoints||{};

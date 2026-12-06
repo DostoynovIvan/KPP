@@ -150,12 +150,19 @@ def page2(pw, srv):
 
 
 def _save_cfg(page):
+    rev = page.evaluate("(window._cfgRev||0)")
     page.evaluate("document.getElementById('cfg-msg').textContent=''")
     page.locator('#tab4 button:has-text("Сохранить")').click()
     page.wait_for_function(
         "document.getElementById('cfg-msg').textContent !== ''",
         timeout=15000)
-    return page.locator("#cfg-msg").text_content()
+    msg = page.locator("#cfg-msg").text_content()
+    # дождаться асинхронного loadCfg()/renderCfgV3 после УСПЕШНОГО save —
+    # иначе re-render перезапишет заполненное значение СЛЕДУЮЩЕГО поля
+    # (race). При ошибке saveCfg() не делает loadCfg() — рендера не будет.
+    if not msg.startswith("Ошибка"):
+        page.wait_for_function("(window._cfgRev||0) > " + str(rev), timeout=15000)
+    return msg
 
 
 def _go_settings(page):
