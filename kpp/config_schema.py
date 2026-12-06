@@ -215,6 +215,9 @@ def validate_config(cfg: dict) -> tuple[bool, list[str]]:
             if "policy" in dw and dw["policy"] not in ("last", "ignore"):
                 _err(errors, "dwell.policy", "last | ignore")
 
+    # --- integrations (Faza 7.6: webhooks out + telegram + заглушки) ---
+    _validate_integrations(errors, cfg.get("integrations"))
+
     # --- repo
     repo = cfg.get("repo", {})
     if not isinstance(repo, dict):
@@ -364,3 +367,69 @@ def changed_paths(old: dict, new: dict, prefix: str = "") -> list[str]:
         else:
             out.extend(changed_paths(old[k], new[k], p))
     return out
+
+
+# ------------------------------------------------------------------ integrations
+def _validate_integrations(errors: list, integ) -> None:
+    """Faza 7.6: integrations.webhooks[] / telegram / bitrix24 / onec.
+    Секреты (webhook-secret, tg-token) — НЕ в конфиге (vault), валидатор
+    их не принимает."""
+    if integ is None:
+        return
+    if not isinstance(integ, dict):
+        _err(errors, "integrations", "объект")
+        return
+    from .webhooks import _CATEGORY_NAMES
+    whs = integ.get("webhooks")
+    if whs is not None:
+        if not isinstance(whs, list):
+            _err(errors, "integrations.webhooks", "массив")
+        else:
+            seen = set()
+            for i, w in enumerate(whs):
+                p = f"integrations.webhooks[{i}]"
+                if not isinstance(w, dict):
+                    _err(errors, p, "объект")
+                    continue
+                name = w.get("name")
+                if not isinstance(name, str) or not (1 <= len(name) <= 64) \
+                        or not name.strip():
+                    _err(errors, f"{p}.name", "строка 1-64")
+                elif name in seen:
+                    _err(errors, f"{p}.name", "дубликат")
+                else:
+                    seen.add(name)
+                url = w.get("url")
+                if not isinstance(url, str) or not url.lower().startswith(
+                        ("http://", "https://")):
+                    _err(errors, f"{p}.url", "http(s)-URL")
+                evs = w.get("events")
+                if evs is not None:
+                    if not isinstance(evs, list) or any(
+                            e not in _CATEGORY_NAMES for e in evs):
+                        _err(errors, f"{p}.events",
+                             "список из: " + ", ".join(_CATEGORY_NAMES))
+                if "secret" in w:
+                    _err(errors, f"{p}.secret",
+                         "секрет только в vault (UI write-only)")
+    tg = integ.get("telegram")
+    if tg is not None:
+        if not isinstance(tg, dict):
+            _err(errors, "integrations.telegram", "объект")
+        else:
+            if "enabled" in tg and not isinstance(tg["enabled"], bool):
+                _err(errors, "integrations.telegram.enabled", "bool")
+            cid = tg.get("chat_id")
+            if cid is not None and (not isinstance(cid, str)
+                                    or not cid.strip()):
+                _err(errors, "integrations.telegram.chat_id", "непустая строка")
+            if "token" in tg:
+                _err(errors, "integrations.telegram.token",
+                     "токен только в vault (UI write-only)")
+    for key in ("bitrix24", "onec"):
+        v = integ.get(key)
+        if v is not None and (not isinstance(v, dict)
+                              or "enabled" in v
+                              and not isinstance(v["enabled"], bool)):
+            _err(errors, f"integrations.{key}",
+                 "объект {enabled: bool} (заглушка)")

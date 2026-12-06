@@ -149,6 +149,18 @@ class Repo:
     recent_events, events_between.
     """
 
+def _fire_listener(repo, e: "Event") -> None:
+    """Faza 7.6: шина событий → webhooks out (event_listener ставит
+    main.build). Ошибка listener'а не роняет запись события."""
+    fn = getattr(repo, "event_listener", None)
+    if fn is None:
+        return
+    try:
+        fn(e.kind, cp=e.cp, plate=e.plate, detail=e.detail, actor=e.actor)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class InMemoryRepo:
     def __init__(self, clock: Callable[[], float] = time.time):
         self._clock = clock
@@ -232,6 +244,23 @@ class InMemoryRepo:
             v.note = note
         return v
 
+    def force_close_visit(self, plate: str, exit_ts: float,
+                          exit_cp: str = "manual") -> Optional[Visit]:
+        """Faza 7.6: ручное закрытие in-progress (open) ИЛИ orphan-визита
+        (UI «Закрыть», confirm + аудит). orphan: exit_ts ставится человеком."""
+        plate = (plate or "").strip().upper()
+        v = None
+        for x in reversed(self._visits):
+            if x.plate == plate and x.status in ("open", "orphan"):
+                v = x
+                break
+        if v is None:
+            return None
+        v.exit_ts = exit_ts
+        v.exit_cp = exit_cp
+        v.status = "closed"
+        return v
+
     def open_visits(self) -> list[Visit]:
         return [v for v in self._visits if v.status == "open"]
 
@@ -247,6 +276,7 @@ class InMemoryRepo:
         e = Event(ts=self._clock(), kind=kind, id=self._next_id(), cp=cp,
                   actor=actor, plate=(plate or "").strip().upper(), detail=detail)
         self._events.append(e)
+        _fire_listener(self, e)
         return e
 
     def recent_events(self, n: int = 50) -> list[Event]:
@@ -262,6 +292,9 @@ class InMemoryRepo:
                      second_result=rec.get("second_result", "") or "")
         self._crossings.append(c)
         return c
+
+    # Faza 7.6: шина событий → webhooks out (ставит main.build)
+    event_listener: Optional[Callable] = None
 
     def update_crossing(self, cross_ts: float, plate: str, conf: float,
                         plateimg: str, in_db: Optional[bool] = None) -> None:
@@ -480,6 +513,34 @@ class FirebirdRepo:
                      entry_cp=ecp or "", confidence=conf or 0.0, rect=rect or "",
                      status="orphan", note=note)
 
+    def force_close_visit(self, plate: str, exit_ts: float,
+                          exit_cp: str = "manual") -> Optional[Visit]:
+        """Faza 7.6: ручное закрытие open/orphan-визита (UI «Закрыть»)."""
+        plate = (plate or "").strip().upper()
+        with self._conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "select ID from KPP_VISITS where STATUS in ('open','orphan') "
+                "and PLATE=? order by ID desc", [plate])
+            rows = cur.fetchall()
+            if not rows:
+                return None
+            vid = rows[0][0]
+            cur.execute(
+                "update KPP_VISITS set EXIT_TS=?, EXIT_CP=?, STATUS='closed' "
+                "where ID=?", [int(exit_ts * 1000), exit_cp, vid])
+            conn.commit()
+            cur.execute(
+                "select PLATE, CAR_ID, SOURCE, ENTRY_TS, EXIT_TS, ENTRY_CP, "
+                "CONFIDENCE, RECT from KPP_VISITS where ID=?", [vid])
+            row = cur.fetchone()
+        (pl, cid, src, ets, xts, ecp, conf, rect) = row
+        return Visit(plate=pl, id=vid, car_id=cid, source=src,
+                     entry_ts=(ets or 0) / 1000.0,
+                     exit_ts=(xts or 0) / 1000.0 if xts else None,
+                     entry_cp=ecp or "", confidence=conf or 0.0, rect=rect or "",
+                     status="closed")
+
     def open_visits(self) -> list[Visit]:
         with self._conn() as conn:
             cur = conn.cursor()
@@ -539,8 +600,10 @@ class FirebirdRepo:
                 [eid, int(time.time() * 1000), kind, cp, actor,
                  (plate or "").strip().upper(), detail[:500]])
             conn.commit()
-        return Event(ts=time.time(), kind=kind, id=eid, cp=cp, actor=actor,
-                     plate=(plate or "").strip().upper(), detail=detail)
+        ev = Event(ts=time.time(), kind=kind, id=eid, cp=cp, actor=actor,
+                   plate=(plate or "").strip().upper(), detail=detail)
+        _fire_listener(self, ev)
+        return ev
 
     def recent_events(self, n: int = 50) -> list[Event]:
         with self._conn() as conn:

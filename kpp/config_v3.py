@@ -528,6 +528,10 @@ def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
         _err(errors, "dry_run", "bool")
     if "dev_cams" in cfg and not isinstance(cfg["dev_cams"], bool):
         _err(errors, "dev_cams", "bool")
+
+    if "integrations" in cfg:
+        from .config_schema import _validate_integrations
+        _validate_integrations(errors, cfg["integrations"])
     if "lpr" in cfg:
         lpr = cfg["lpr"]
         if not isinstance(lpr, dict):
