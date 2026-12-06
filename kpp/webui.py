@@ -56,6 +56,8 @@ def classify_restart(old: dict, new: dict) -> list[str]:
             continue  # hot (engine.reload_cfgs)
         if parts[0] == "shadow":
             continue  # hot (kpp-shadow перечитывает config)
+        if parts[0] == "dwell":
+            continue  # hot (7.4: engine.set_dwell — overstay + policy)
         if parts[0] == "anpr":
             u = (RESTART_ANPR_WEB if len(parts) > 1 and parts[1] in
                  ("formats", "detector_conf_threshold") else RESTART_ANPR_FEED)
@@ -81,6 +83,8 @@ def _classify_restart_v3(old: dict, new: dict) -> list[str]:
             continue  # hot (checkpoints.<cp>.logic.*)
         if parts[0] == "shadow":
             continue  # hot (kpp-shadow перечитывает config)
+        if parts[0] == "dwell":
+            continue  # hot (7.4: engine.set_dwell — overstay + policy)
         if parts[0] == "api":
             continue  # hot (7.3: флаг /v1 + rate-limit применяются сразу)
         if parts[0] == "anpr":
@@ -177,6 +181,16 @@ class AppState:
         api0 = cfg.get("api") if isinstance(cfg.get("api"), dict) else None
         if api0 is not None:
             self.v1_enabled = bool(api0.get("enabled", True))
+        # фАЗА 7.4: dwell (hot: overstay-порог + политика повторного entry)
+        dw = cfg.get("dwell") if isinstance(cfg.get("dwell"), dict) else None
+        if dw is not None:
+            try:
+                self.engine.set_dwell(
+                    overstay_s=float(dw.get("overstay_minutes", 480)) * 60.0
+                    if "overstay_minutes" in dw else None,
+                    policy=dw.get("policy"))
+            except (TypeError, ValueError):
+                pass  # валидатор уже отклонил; движок остаётся со старым
         ui = cfg.get("ui", {})
         mb = cfg.get("modbus", {})
         auto_global = cfg.get("auto_open", self.engine.auto_open)
@@ -938,6 +952,19 @@ HTML = """<!doctype html>
 </div>
 
 <div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 4px">Пребывание (dwell: overstay + повторный въезд)</h3>
+  <div class="fld"><label>Порог overstay, мин (0 — выкл)</label>
+    <input type="number" data-path="dwell.overstay_minutes" style="width:100px">
+    <div class="hint">Машина на территории дольше порога (in-progress пребывание) → событие «overstay» в инциденты/журнал (номер, чекпоинт, минуты). Одно событие на пребывание (не спамит). Hot: без рестарта. Дефолт 480 (8 ч).</div></div>
+  <div class="fld"><label>Повторный въезд без выезда</label>
+    <select data-path="dwell.policy" style="width:380px">
+      <option value="last">last — новый визит закрывает старый (старый → «брак/orphan», в статистику не идёт)</option>
+      <option value="ignore">ignore — повторный въезд не создаёт новый визит (первый въезд продолжает идти)</option>
+    </select>
+    <div class="hint">Что делать, если машина «на территории», а на въезде снова её номер. Hot: без рестарта.</div></div>
+</div>
+
+<div class="card" style="margin-top:14px">
   <h3 style="margin:0 0 4px">6. Безопасность / сервисы</h3>
   <div class="fld"><label>Сухой режим</label>
     <label style="font-weight:400"><input type="checkbox" data-path="dry_run"> dry_run — без живых реле</label>
@@ -1024,6 +1051,23 @@ HTML = """<!doctype html>
  <div class="grid">
   <div class="card"><h3 style="margin:0 0 6px">Инциденты</h3><div id="an-inc-sum" style="font-size:13px;margin-bottom:6px"></div><table id="an-inc"></table></div>
   <div class="card"><h3 style="margin:0 0 6px">DI-диагностика</h3><table id="an-di"></table></div>
+ </div>
+ <div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 6px">Пребывание (KPP_VISITS: въезд → выезд)</h3>
+  <div class="grid">
+   <div class="card" style="text-align:center"><div style="font-size:12px;color:#8fa1b8">Сейчас на территории</div><div id="an-dwell-onsite" style="font-size:15px;font-weight:700;margin-top:4px">—</div><div id="an-dwell-onsite-who" style="font-size:12px;color:#8fa1b8;margin-top:4px"></div></div>
+   <div class="card" style="text-align:center"><div style="font-size:12px;color:#8fa1b8">Среднее за день (последний день с визитами)</div><div id="an-dwell-mean-day" style="font-size:26px;font-weight:700">—</div><div id="an-dwell-mean-day-sub" style="font-size:12px;color:#8fa1b8;margin-top:4px"></div></div>
+   <div class="card" style="text-align:center"><div style="font-size:12px;color:#8fa1b8">Визитов закрыто за период</div><div id="an-dwell-closed" style="font-size:26px;font-weight:700">—</div><div id="an-dwell-closed-sub" style="font-size:12px;color:#8fa1b8;margin-top:4px"></div></div>
+  </div>
+  <div class="grid" style="margin-top:12px">
+   <div class="card" style="margin:0"><h3 style="margin:0 0 6px">Топ-10 по суммарному времени</h3><table id="an-dwell-top"></table></div>
+   <div class="card" style="margin:0">
+    <h3 style="margin:0 0 6px">Визиты (фильтр по машине)</h3>
+    <input id="an-dwell-plate" placeholder="например A123BB196" style="width:160px;background:#16202f;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:3px 8px;font-size:12px" oninput="anDwellTable()">
+    <table id="an-dwell" style="margin-top:6px"></table>
+   </div>
+  </div>
+  <div class="hint" style="margin-top:6px">Экспорт (кнопки сверху) — xlsx/csv: лист/секция «Визиты» + «По машинам». Overstay-события — в «Инциденты» выше.</div>
  </div>
 </div>
 
@@ -1288,6 +1332,7 @@ async function loadAnalytics(){
     st.textContent = 'обновлено ' + new Date().toLocaleTimeString('ru') +
       ' · период: ' + days + ' дн' + (cp!=='all'?' · cp='+cp:'') + (indb!=='all'?' · '+indb:'');
     st.className = 'lamp-txt ok';
+    anDwell(j.m5_dwell);
   } catch(e) {
     st.textContent = 'ошибка: ' + e.message; st.className = 'lamp-txt bad';
   }
@@ -1297,6 +1342,54 @@ function anExport(fmt){
   const cp = document.getElementById('an-cp').value;
   const indb = document.getElementById('an-indb').value;
   window.open('/api/analytics/export?fmt='+fmt+'&days='+days+'&cp='+cp+'&in_db='+indb, '_blank');
+}
+// ------------------------------------------------------------ пребывание (7.4)
+let _dwellData = null;
+function _fmtDurMin(s){
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s/3600), m = Math.floor((s%3600)/60);
+  return h ? h+' ч '+(m?m+' мин':'') : (m ? m+' мин' : Math.round(s/60)+' мин');
+}
+function anDwell(d){
+  if(!d) return;
+  _dwellData = d;
+  const os = d.on_site||[];
+  document.getElementById('an-dwell-onsite').textContent = os.length;
+  document.getElementById('an-dwell-onsite-who').innerHTML =
+    os.length ? os.map(v=>v.plate+' · '+(new Date(v.since*1000).toLocaleString('ru'))+' ('+_fmtDurMin(v.dur_s)+')').join('; ') : 'пусто';
+  const days = Object.keys(d.by_day||{});
+  if(days.length){
+    const last = days[days.length-1];
+    document.getElementById('an-dwell-mean-day').textContent = _fmtDurMin(d.by_day[last].mean_s);
+    document.getElementById('an-dwell-mean-day-sub').textContent = last+' · визитов: '+d.by_day[last].visits;
+  } else {
+    document.getElementById('an-dwell-mean-day').textContent = '—';
+    document.getElementById('an-dwell-mean-day-sub').textContent = 'визитов за период нет';
+  }
+  document.getElementById('an-dwell-closed').textContent = d.closed;
+  document.getElementById('an-dwell-closed-sub').textContent =
+    (d.closed? 'среднее '+_fmtDurMin(d.mean_s)+' · максимум '+_fmtDurMin(d.max_s) : '—')+
+    (d.orphan? ' · брак (повторный въезд): '+d.orphan : '');
+  anTable('an-dwell-top', ['Номер','Визитов','Суммарно','Среднее','Максимум'],
+    (d.top||[]).map(s=>[s.plate, s.visits, _fmtDurMin(s.total_s),
+                        _fmtDurMin(s.mean_s), _fmtDurMin(s.max_s)]));
+  anDwellTable();
+}
+function anDwellTable(){
+  if(!_dwellData) return;
+  const q = (document.getElementById('an-dwell-plate')?.value||'').trim().toUpperCase();
+  let rows = _dwellData.visits||[];
+  if(q) rows = rows.filter(v=>v.plate.includes(q));
+  const shown = rows.slice(0,100);
+  anTable('an-dwell', ['Машина','Въезд','Выезд','Время','Статус'],
+    shown.map(v=>[v.plate||'(без номера)',
+      new Date(v.entry_ts*1000).toLocaleString('ru'),
+      v.exit_ts? new Date(v.exit_ts*1000).toLocaleString('ru') : '—',
+      v.in_progress? '… ('+_fmtDurMin(v.dur_s)+')' : _fmtDurMin(v.dur_s),
+      v.status==='open'? 'на территории' : (v.status==='orphan'? 'брак' : 'закрыт')]));
+  if(rows.length > shown.length)
+    document.getElementById('an-dwell').insertAdjacentHTML('beforeend',
+      '<tr><td colspan="5" style="color:#8fa1b8">… ещё '+(rows.length-shown.length)+' (фильтр по машине)</td></tr>');
 }
 // ------------------------------------------------------------ настройки (v2)
 const FMTS = ["ru","kz","by","de","fr","it","es","be","pt","tr"];

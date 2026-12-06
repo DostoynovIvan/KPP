@@ -154,6 +154,24 @@ def _docx_analytics(doc, a: Optional[dict]):
                 [["Время", "Вид", "CP", "Номер", "Детали"]]
                 + [[_fmt_ts(x["ts"]), x["kind"], x["cp"], x["plate"], x["detail"]]
                    for x in m7["last"]])
+    # фАЗА 7.4: визиты + агрегаты по машинам (m5_dwell)
+    dw = a.get("m5_dwell") or {}
+    if dw.get("visits"):
+        _docx_table(doc, "Визиты (пребывание)",
+                    [["Машина", "Въезд", "Выезд", "Время, мин", "Статус",
+                      "Источник"]]
+                    + [[v["plate"], _fmt_ts(v["entry_ts"]),
+                        _fmt_ts(v["exit_ts"]) if v["exit_ts"] else "",
+                        round(v["dur_s"] / 60.0, 1), v["status"], v["source"]]
+                       for v in dw["visits"]])
+    if dw.get("top"):
+        _docx_table(doc, "Пребывание: по машинам",
+                    [["Машина", "Визитов", "Суммарно, мин", "Среднее, мин",
+                      "Максимум, мин"]]
+                    + [[s["plate"], s["visits"], round(s["total_s"] / 60.0, 1),
+                        round(s.get("mean_s", 0.0) / 60.0, 1),
+                        round(s["max_s"] / 60.0, 1)]
+                       for s in dw["top"]])
     _docx_table(doc, "DI-диагностика",
                 [["Показатель", "Значение"]]
                 + [["Замыканий DI0–3 за период", m8["closes_total"]],
@@ -300,6 +318,26 @@ def _pdf_analytics(els, a: Optional[dict], tbl, body, bold):
         ["Светофор 24ч",
          ", ".join(f"DI{k}:{'●' if v else '○'}" for k, v in sorted(m8["traffic_light"].items()))],
     ]))
+    # фАЗА 7.4: визиты + агрегаты по машинам (m5_dwell)
+    dw = a.get("m5_dwell") or {}
+    if dw.get("visits"):
+        els.append(Spacer(1, 2 * mm))
+        els.append(Paragraph("Визиты (пребывание)", bold))
+        els.append(tbl(["Машина", "Въезд", "Выезд", "Мин", "Статус"]
+                       + [[v["plate"], _fmt_ts(v["entry_ts"]),
+                           _fmt_ts(v["exit_ts"]) if v["exit_ts"] else "",
+                           round(v["dur_s"] / 60.0, 1), v["status"]]
+                          for v in dw["visits"][:100]]))
+    if dw.get("top"):
+        els.append(Spacer(1, 2 * mm))
+        els.append(Paragraph("Пребывание: по машинам", bold))
+        els.append(tbl(["Машина", "Визитов", "Сумм. мин", "Средн. мин",
+                        "Макс. мин"]
+                       + [[s["plate"], s["visits"],
+                           round(s["total_s"] / 60.0, 1),
+                           round(s.get("mean_s", 0.0) / 60.0, 1),
+                           round(s["max_s"] / 60.0, 1)]
+                          for s in dw["top"]]))
 
 
 def write_xlsx(rd_sum: dict, f: ReportFilter, out: str,
@@ -368,6 +406,24 @@ def _xlsx_analytics(wb, a: Optional[dict]):
                  ["Сейчас на площадке (occupancy)", m5["occupancy"]],
                  ["Кто на площадке",
                   ", ".join(v["plate"] for v in m5["on_site"]) or "—"]])
+    # фАЗА 7.4: визиты + агрегаты по машинам (m5_dwell)
+    dw = a.get("m5_dwell") or {}
+    _xlsx_sheet(wb, "Визиты",
+                ["Машина", "Въезд", "Выезд", "Время, мин", "Статус",
+                 "Источник"],
+                [[v["plate"], _fmt_ts(v["entry_ts"]),
+                  _fmt_ts(v["exit_ts"]) if v["exit_ts"] else "",
+                  round(v["dur_s"] / 60.0, 1),
+                  {"open": "на территории", "orphan": "брак (повторный въезд)"}
+                  .get(v["status"], v["status"]), v["source"]]
+                 for v in dw.get("visits", [])])
+    _xlsx_sheet(wb, "По машинам (время)",
+                ["Машина", "Визитов", "Суммарно, мин", "Среднее, мин",
+                 "Максимум, мин"],
+                [[s["plate"], s["visits"], round(s["total_s"] / 60.0, 1),
+                  round(s.get("mean_s", 0.0) / 60.0, 1),
+                  round(s["max_s"] / 60.0, 1)]
+                 for s in dw.get("top", [])])
     _xlsx_sheet(wb, "Пропуски", ["Показатель", "Значение"],
                 [["Выдано за период", m6["issued"]],
                  ["Использованы", m6["used"]],
@@ -391,7 +447,8 @@ def _xlsx_analytics(wb, a: Optional[dict]):
                   ", ".join(f"DI{k}:{'●' if v else '○'}" for k, v in sorted(m8["traffic_light"].items()))]])
 
 
-def write_csv(events: list[dict], f: ReportFilter, out: str):
+def write_csv(events: list[dict], f: ReportFilter, out: str,
+              a: Optional[dict] = None):
     with open(out, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["time", "camera (cp)", "plate", "in_db",
@@ -402,6 +459,28 @@ def write_csv(events: list[dict], f: ReportFilter, out: str):
                         1 if e["in_db"] else 0,
                         f"{e['confidence']:.3f}", e["conf_bin"], e["format"],
                         e["driver"], e["source"]])
+        # фАЗА 7.4: раздел «Пребывание» (визиты + агрегаты по машинам)
+        dw = (a or {}).get("m5_dwell") or {}
+        if dw.get("visits"):
+            w.writerow([])
+            w.writerow(["# Пребывание: визиты"])
+            w.writerow(["plate", "entry", "exit", "duration_min",
+                        "status", "source"])
+            for v in dw["visits"]:
+                w.writerow([v["plate"], _fmt_ts(v["entry_ts"]),
+                            _fmt_ts(v["exit_ts"]) if v["exit_ts"] else "",
+                            round(v["dur_s"] / 60.0, 1), v["status"],
+                            v["source"]])
+        if dw.get("top"):
+            w.writerow([])
+            w.writerow(["# Пребывание: по машинам"])
+            w.writerow(["plate", "visits", "total_min", "mean_min",
+                        "max_min"])
+            for s in dw["top"]:
+                w.writerow([s["plate"], s["visits"],
+                            round(s["total_s"] / 60.0, 1),
+                            round(s.get("mean_s", 0.0) / 60.0, 1),
+                            round(s["max_s"] / 60.0, 1)])
     return out
 
 
@@ -429,7 +508,8 @@ def build(repo, f: ReportFilter, out_dir: str,
     if "xlsx" in fmts:
         out["xlsx"] = write_xlsx(s, f, os.path.join(out_dir, base + ".xlsx"), a=a)
     if "csv" in fmts:
-        out["csv"] = write_csv(events, f, os.path.join(out_dir, base + ".csv"))
+        out["csv"] = write_csv(events, f, os.path.join(out_dir, base + ".csv"),
+                               a=a)
     out["summary"] = s
     out["analytics"] = a
     return out

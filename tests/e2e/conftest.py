@@ -95,7 +95,10 @@ def kpp_server():
         raise RuntimeError("kpp e2e server не поднялся")
     yield {"base_url": base_url,
            "auth": "Basic " + base64.b64encode(
-               f"{USER}:{PASS}".encode()).decode()}
+               f"{USER}:{PASS}".encode()).decode(),
+           # фАЗА 7.4: доступ к движку/repo для seed (dwell-тесты)
+           "app": app.state.app, "repo": _repo,
+           "engine": app.state.app.engine}
     server.should_exit = True
     th.join(timeout=10)
 

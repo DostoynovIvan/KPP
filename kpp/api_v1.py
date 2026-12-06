@@ -233,6 +233,7 @@ def make_v1_routes(api: FastAPI, app) -> None:
                         ("m1_flows", "m2_known_unknown", "m3_top_plates",
                          "m4_quality")},
             "dwell": {"m5_stays": res.get("m5_stays"),
+                      "m5_dwell": res.get("m5_dwell"),
                       "m6_passes": res.get("m6_passes")},
             "incidents": {"m7_incidents": res.get("m7_incidents"),
                           "m8_di": res.get("m8_di")},

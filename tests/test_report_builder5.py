@@ -55,13 +55,17 @@ def test_csv_rows_and_columns(tmp_path):
     assert rows[0] == ["time", "camera (cp)", "plate", "in_db",
                        "confidence", "conf_bin", "format", "driver", "source"]
     data = rows[1:]
-    assert len(data) == 9
-    first = data[0]
+    # фАЗА 7.4: после проездов — разделы «# Пребывание: …»
+    crossing_rows = data[:9]
+    assert len(crossing_rows) == 9
+    assert any(r and r[0].startswith("# Пребывание: визиты") for r in data[9:])
+    assert any(r and r[0].startswith("# Пребывание: по машинам") for r in data[9:])
+    first = crossing_rows[0]
     assert first[0] == "01.12 10:00"              # ts в секундах, не в мс
     assert first[2] == "A123BB196" and first[4] == "0.950"
     assert first[5] == "≥0.9" and first[6] == "RU"
     # неизвестный BY-номер
-    by_row = [r for r in data if r[2] == "1234AA"][0]
+    by_row = [r for r in crossing_rows if r[2] == "1234AA"][0]
     assert by_row[6] == "BY" and by_row[3] == "0"
 
 
