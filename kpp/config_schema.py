@@ -77,21 +77,35 @@ def _validate_cameras(errors, cams):
             continue
         url = c.get("url", "")
         source = c.get("source", "rtsp")
-        if source not in ("rtsp", "http"):
-            _err(errors, f"{p}.source", "rtsp | http")
+        if source not in ("rtsp", "http", "onvif"):
+            _err(errors, f"{p}.source",
+                 f"«{source}» не поддерживается — выберите rtsp, http или onvif")
             continue
         if not isinstance(url, str) or "://" not in url:
-            _err(errors, f"{p}.url", "URL с схемой")
+            _err(errors, f"{p}.url",
+                 "в URL нет схемы. Введите адрес вида rtsp://@host/path "
+                 "или http://host/path, либо добавьте камеру из ONVIF-поиска")
             continue
-        if source == "rtsp":
-            if not url.startswith("rtsp://"):
-                _err(errors, f"{p}.url", "rtsp:// при source=rtsp")
-            if _RTSP_PASSWORD.match(url):
-                _err(errors, f"{p}.url",
-                     "пароль запрещён в URL (только rtsp-creds.txt: rtsp://@host/...)")
-        else:
+        if source == "rtsp" and not url.startswith("rtsp://"):
+            _err(errors, f"{p}.url",
+                 "Источник выбран «RTSP», а URL начинается не с rtsp://. "
+                 "Для RTSP введите адрес вида rtsp://@host:554/path "
+                 "(без пароля) или верните источник HTTP")
+        if source in ("rtsp", "onvif") and _RTSP_PASSWORD.match(url):
+            _err(errors, f"{p}.url",
+                 "В URL указан пароль. Не вставляйте пароль в URL — "
+                 "введите логин/пароль в полях кредов этой камеры ниже "
+                 "(хранятся в rtsp-creds.txt)")
+        if source == "onvif" and not url.startswith("rtsp://"):
+            _err(errors, f"{p}.url",
+                 "Источник «ONVIF»: URL должен быть RTSP-URI из ONVIF-профиля "
+                 "(rtsp://...). Заполните его кнопкой «Добавить из ONVIF»")
+        if source == "http":
             if not url.lower().startswith(("http://", "https://")):
-                _err(errors, f"{p}.url", "http(s):// при source=http")
+                _err(errors, f"{p}.url",
+                     "Источник выбран «HTTP», а URL начинается с rtsp://. "
+                     "Для HTTP введите адрес вида http://host/path (MJPEG) "
+                     "или верните источник RTSP")
         _check_range(errors, p, c, "snap_width", 16, 3840, "int")
         _check_range(errors, p, c, "quality", 1, 100, "int")
         om = c.get("osd_mask")

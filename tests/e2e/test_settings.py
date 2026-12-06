@@ -254,7 +254,7 @@ def test_ui_settings_tab(page, cfg_server):
     page.locator(".tabs .tab").nth(4).click()
     page.wait_for_function(
         "document.querySelector('input[data-path=\"modbus.host\"]') && "
-        "document.querySelector('input[data-path=\"modbus.host\"').value !== ''",
+        "document.querySelector('input[data-path=\"modbus.host\"]').value !== ''",
         timeout=8000)
     # форма заполнена из API
     assert page.locator('input[data-path="modbus.host"]').input_value() == "127.0.0.1"
