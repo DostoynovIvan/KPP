@@ -141,6 +141,7 @@ class CamService:
         r = self.engine.camera_plate(cp, plate, conf,
                                      source=f"camera_lpr:{cid}")
         self.log.info("camera %s ANPR %s (%s): %s", cid, plate, cp, r)
+        return r
 
     # ------------------------------------------------------------------
     def do_open_for_cp(self, cp: str) -> None:

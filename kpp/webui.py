@@ -746,6 +746,46 @@ class OnvifIpReq(BaseModel):
     timeout_s: float = 5.0
     ips: list[str] = []   # discover: явные цели (unicast-пробы)
 
+class CamTestReq(BaseModel):
+    """POST /api/cameras/test_connection (wizard, до сохранения)."""
+    plugin_id: str = ""
+    host: str = ""
+    port: int = 0
+    user: str = ""
+    password: str = ""
+
+class CamTestSavedReq(BaseModel):
+    """POST /api/cameras/{cam}/test — пустое тело = креды из vault."""
+    host: str = ""
+    port: int = 0
+    plugin_id: str = ""
+    user: str = ""
+    password: str = ""
+
+class CamAddReq(BaseModel):
+    """POST /api/cameras (wizard: сохранить новую камеру)."""
+    checkpoint: str = ""
+    label: str = ""
+    plugin_id: str = ""
+    host: str = ""
+    port: int = 0
+    user: str = ""
+    password: str = ""
+    lpr_priority: str = "off"
+    io_mapping: dict = {}
+    source: str = "rtsp"
+    url: str = ""
+
+class CamUpdateReq(BaseModel):
+    """PUT /api/cameras/{cam} — частичное обновление (None = не менять)."""
+    plugin_id: Optional[str] = None
+    host: Optional[str] = None
+    port: Optional[int] = None
+    lpr_priority: Optional[str] = None
+    io_mapping: Optional[dict] = None
+    label: Optional[str] = None
+    capabilities: Optional[dict] = None
+
 class OnvifProfReq(BaseModel):
     ip: str = ""
     port: int = 80
@@ -1079,7 +1119,8 @@ HTML = """<!doctype html>
   <h3 style="margin:0 0 4px">1. Камеры (N)</h3>
   <div class="hint" style="margin-bottom:10px">Каждая камера привязана к чекпоинту (основная для номера). Логин/пароль — на карточке (write-only, rtsp-creds.txt). ONVIF — поиск, профили, RTSP-URL, PTZ.</div>
   <div id="cfg-cams-v3"></div>
-  <button class="st" onclick="cpAddCam()">+ Добавить камеру</button>
+  <button class="open" onclick="openCamWizard()">+ Добавить камеру (мастер)</button>
+  <button class="st" onclick="cpAddCam()">+ Добавить камеру (legacy)</button>
 </div>
 
 <div class="card" style="margin-top:14px">
@@ -2183,6 +2224,12 @@ function _cpCardV3(id, c){
       '<option value="log"'+((lg.entry_no_plate??'log')==='log'?' selected':'')+'>только в журнал</option>'+
       '<option value="alarm"'+((lg.entry_no_plate??'log')==='alarm'?' selected':'')+'>уведомить</option></select>'+
     '<div class="hint">Инциденты: «машина выехала, не заезжая» и «на въезде номер не прочитан». Hot: без рестарта.</div></div>'+
+    '<div class="fld"><label>Кто открывает шлагбаун (do_action)</label>'+
+    '<select data-path="checkpoints.'+id+'.logic.do_action" style="width:300px">'+
+      '<option value="device"'+((lg.do_action||'device')==='device'?' selected':'')+'>device — реле контроллера (Modbus, как сейчас)</option>'+
+      '<option value="camera_do"'+(lg.do_action==='camera_do'?' selected':'')+'>camera_do — DO камеры (по маппингу I/O на карточке камеры)</option>'+
+      '<option value="both"'+(lg.do_action==='both'?' selected':'')+'>both — и реле, и DO камеры</option></select>'+
+    '<div class="hint">При whitelist-хите: DO с действием «открыть шлагбаун» на камере чекпоинта срабатывает. Hot: без рестарта.</div></div>'+
     '</div>';
 }
 function _camCardV3(id, c){
@@ -2245,7 +2292,112 @@ function _camCardV3(id, c){
     '<div id="onvif-snapdiv-'+id+'" style="margin-top:6px;display:none"><img id="onvif-snap-'+id+'" style="max-width:320px;border-radius:6px" alt="snapshot"></div>'+
     '<div class="hint">Найти камеры ONVIF — поиск по сети (read-only). «Возможности + профили» — спрашивает камеру (read-only). «Добавить» — возьмёт RTSP-URL из профиля и заполнит поля выше (нажмите «Сохранить»). PTZ — только после добавления, если у камеры есть PTZ; команды идут только по явному нажатию.</div>'+
     '</div>'+
+    _camPluginV3(id, c)+
     '</div>';
+}
+function _capBadges(caps){
+  if(!caps) return '';
+  const B = (on, t) => on ? '<span class="tag" style="background:#1c3a2a;color:#7fd79a;margin-right:4px">'+t+'</span>' : '';
+  return B(caps.embedded_anpr,'ANPR встроен') + B(caps.di,'DI×'+(caps.di_ports||0)) + B(caps.do,'DO×'+(caps.do_ports||0)) + B(caps.ptz,'PTZ') + B(caps.snapshot,'snapshot');
+}
+function _camPluginV3(id, c){
+  const caps = c.capabilities||{};
+  const iom = c.io_mapping||{};
+  const diPorts = caps.di_ports||0, doPorts = caps.do_ports||0;
+  const lprSel = '<select data-path="cameras.'+id+'.lpr_priority" style="width:340px">'+
+    '<option value="off"'+((c.lpr_priority||'off')==='off'?' selected':'')+'>off — локальный LPR основной, камера — fallback</option>'+
+    '<option value="on"'+(c.lpr_priority==='on'?' selected':'')+'>on — камера приоритетнее (embedded ANPR)</option></select>';
+  const diActions = {barrier_trigger:'петля перед шлагбаумом (di_before)', manual_button:'кнопка/петля после (di_after)', custom:'без действия (только DI-таблица)'};
+  const doActions = {barrier_open:'открыть шлагбаун', barrier_close:'закрыть шлагбаун', light_on:'включить свет', light_off:'выключить свет', custom:'без действия'};
+  const ioRow = (side, port, actions) => {
+    const cur = (iom[side]||{})[String(port)]||'';
+    const lab = (side==='do' ? 'DO' : 'DI') + port;
+    let opts = '<option value=""'+(cur===''?' selected':'')+'>— без действия —</option>';
+    for(const [v, t] of Object.entries(actions)) opts += '<option value="'+v+'"'+(v===cur?' selected':'')+'>'+t+'</option>';
+    return '<div style="margin:3px 0">'+lab+' '+
+      '<select data-path="cameras.'+id+'.io_mapping.'+side+'.'+port+'" style="width:300px">'+opts+'</select></div>';
+  };
+  let ioHtml = '';
+  const nDo = Math.max(doPorts, Object.keys(iom.do||{}).length);
+  if(nDo > 0){
+    let rows = '';
+    for(let i=1;i<=nDo;i++) rows += ioRow('do', i, doActions);
+    ioHtml += '<div class="fld"><label>DO — выходные реле камеры (действия)</label>'+rows+
+      '<div class="hint">DO1/DO2 — физические релейные выходы камеры (шлагбаун/свет). При whitelist-хите: DO с действием «открыть шлагбаун» срабатывает (см. do_action в логике чекпоинта). Hot: без рестарта.</div></div>';
+  }
+  if(diPorts > 0){
+    let rows = '';
+    for(let i=1;i<=diPorts;i++) rows += ioRow('di', i, diActions);
+    ioHtml += '<div class="fld"><label>DI — входные датчики камеры (триггеры)</label>'+rows+
+      '<div class="hint">DI камеры → DI-контур: «петля перед» = di_before (снять кадр/открыть), «кнопка после» = di_after (подтвердить проезд). События видны в DI-таблице (source camera). Hot: без рестарта.</div></div>';
+  }
+  return '<div style="margin-top:10px;border-top:1px dashed #2c3a4d;padding-top:10px">'+
+    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'+
+    '<b style="font-size:13px">Плагин (события + I/O)</b>'+
+    '<select data-path="cameras.'+id+'.plugin_id" id="camplug-'+id+'" style="width:230px" onchange="camPlugChanged(\''+id+'\')">'+
+      '<option value=""'+(!c.plugin_id?' selected':'')+'>— legacy (URL выше, без событий) —</option>'+
+      '<option value="onvif"'+(c.plugin_id==='onvif'?' selected':'')+'>ONVIF (generic)</option>'+
+      '<option value="hikvision"'+(c.plugin_id==='hikvision'?' selected':'')+'>Hikvision (ISAPI)</option>'+
+    '</select>'+
+    '<span id="camcaps-'+id+'" style="font-size:12px">'+_capBadges(caps)+'</span>'+
+    '</div>'+
+    '<div class="fld" style="margin-top:8px"><label>Адрес камеры (IP:порт, ISAPI)</label>'+
+    '<input type="text" data-path="cameras.'+id+'.host" style="width:200px" value="'+_esc3(c.host||'')+'" placeholder="192.0.2.60">'+
+    '<input type="number" data-path="cameras.'+id+'.port" style="width:80px" value="'+(c.port!=null?c.port:80)+'" placeholder="80">'+
+    '<button class="st" onclick="camTest(\''+id+'\')">Проверить соединение</button>'+
+    '<span id="camtest-'+id+'" style="font-size:12px"></span>'+
+    '</div>'+
+    '<div class="fld"><label>Приоритет ANPR (embedded LPR камеры vs локальный)</label>'+lprSel+
+    '<div class="hint">on — номер с камеры идёт первым (дедупликация 30 c по номеру+чекпоинту); off — локальный пайплайн основной, камера — страховка. Hot: без рестарта.</div></div>'+
+    '<div id="camio-'+id+'" style="display:'+(c.plugin_id?'block':'none')+'">'+ioHtml+
+    '<div class="hint">Вкладка I/O: маппинг физических портов камеры на действия. Сохраняется кнопкой «Сохранить» сверху. Hot: без рестарта.</div></div>'+
+    '<div class="fld"><label>Статус подписки</label><span id="camstatus-'+id+'" class="hint">…</span></div>'+
+    '</div>';
+}
+function camPlugChanged(id){
+  const sel = document.getElementById('camplug-'+id);
+  const io = document.getElementById('camio-'+id);
+  if(io) io.style.display = (sel && sel.value) ? 'block' : 'none';
+}
+async function camTest(id){
+  const out = document.getElementById('camtest-'+id);
+  if(out){ out.textContent = 'проверяю…'; out.style.color = '#8fa1b8'; }
+  const g = p => { const el = document.querySelector('[data-path="cameras.'+id+'.'+p+'"]'); return el ? el.value : ''; };
+  const pid = g('plugin_id');
+  const body = {host: g('host'), port: parseInt(g('port')||'0',10), plugin_id: pid};
+  try{
+    const r = await fetch('/api/cameras/'+encodeURIComponent(id)+'/test', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(j.detail||r.status);
+    if(j.status !== 'ok') throw new Error(j.message||'нет связи');
+    const dev = j.device||{};
+    if(out){ out.textContent = '✓ '+(dev.model||'OK')+(dev.fw?' · '+dev.fw:''); out.style.color = '#7fd79a'; }
+    const capsEl = document.getElementById('camcaps-'+id);
+    if(capsEl) capsEl.innerHTML = _capBadges(j.capabilities);
+    if(j.capabilities && Object.keys(j.capabilities).length){
+      const ru = await fetch('/api/cameras/'+encodeURIComponent(id), {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({capabilities: j.capabilities})});
+      const rj = await ru.json().catch(()=>({}));
+      if(!ru.ok) throw new Error('капс: '+(rj.detail||ru.status));
+    }
+    const io = document.getElementById('camio-'+id);
+    if(io){ io.style.display = pid ? 'block' : 'none'; }
+    renderCamStatus();
+  }catch(e){
+    if(out){ out.textContent = '✗ '+e.message; out.style.color = '#ff8f8f'; }
+  }
+}
+async function renderCamStatus(){
+  try{
+    const r = await fetch('/api/cameras');
+    const j = await r.json().catch(()=>({}));
+    for(const [cam, st] of Object.entries(j.status||{})){
+      const el = document.getElementById('camstatus-'+cam);
+      if(!el) continue;
+      const color = st.state==='subscribed' ? '#7fd79a' : (st.state==='error' ? '#ff8f8f' : '#8fa1b8');
+      el.textContent = st.state+(st.detail?(' — '+st.detail):'')+(st.reconnects?(' (reconnect×'+st.reconnects+')'):'');
+      el.style.color = color;
+    }
+  }catch(e){}
 }
 function renderCfgV3(cfg){
   _cfg = cfg;
@@ -2316,6 +2468,7 @@ function renderCfgV3(cfg){
     else if(v!=null) el.value = v;
   }
   window._cfgRev = (window._cfgRev||0)+1;  // rev. рендера (tесты ждут стабильной формы)
+  renderCamStatus();
 }
 function cpAddCp(){
   _cfg.checkpoints = _cfg.checkpoints||{};
@@ -2341,6 +2494,102 @@ function cpDelCp(id){
   delete _cfg.checkpoints[id];
   for(const cm of Object.values(_cfg.cameras||{})) if(cm && cm.checkpoint===id) cm.checkpoint = rest[0]||null;
   renderCfgV3(_cfg);
+}
+async function openCamWizard(){
+  window._cwPlugins = null;
+  try{
+    const r = await fetch('/api/cam-plugins');
+    const j = await r.json().catch(()=>({}));
+    window._cwPlugins = j.plugins||[];
+  }catch(e){ window._cwPlugins = []; }
+  const ov = document.createElement('div');
+  ov.id = 'cw-ov';
+  ov.style.cssText = 'position:fixed;inset:0;background:rgba(8,12,18,.78);z-index:99;display:flex;align-items:center;justify-content:center';
+  let vendOpts = '<option value="">— legacy (RTSP/HTTP URL, без событий) —</option>';
+  for(const pl of (window._cwPlugins||[]))
+    vendOpts += '<option value="'+pl.vendor+'">'+pl.name+' ('+pl.vendor+')</option>';
+  const cps = Object.keys((_cfg||{}).checkpoints||{});
+  ov.innerHTML = '<div style="background:#141a23;border:1px solid #2c3a4d;border-radius:8px;padding:18px;width:520px;max-height:90vh;overflow-y:auto">'+
+    '<b style="font-size:15px">Добавить камеру — шаг <span id="cw-step">1</span>/3</b>'+
+    '<button class="st" onclick="document.getElementById(\'cw-ov\').remove()" style="float:right">Закрыть</button>'+
+    '<div id="cw-s1" class="fld" style="margin-top:12px"><label>Вендор / плагин камеры</label>'+
+    '<select id="cw-vendor" style="width:100%">'+vendOpts+'</select>'+
+    '<div class="hint">Вендор определяет, какие события и I/O доступны. Legacy — обычный RTSP/HTTP (камера без событий, локальный ANPR).</div>'+
+    '<div class="btns" style="margin-top:10px"><button class="open" onclick="cwStep(2)">Далее</button></div></div>'+
+    '<div id="cw-s2" style="display:none">'+
+    '<div class="fld"><label>IP камеры (host)</label><input type="text" id="cw-host" style="width:100%" placeholder="192.0.2.60"></div>'+
+    '<div class="fld"><label>Порт ISAPI</label><input type="number" id="cw-port" value="80" style="width:90px"></div>'+
+    '<div class="fld"><label>Логин (write-only)</label><input type="text" id="cw-user" style="width:200px" value="admin"></div>'+
+    '<div class="fld"><label>Пароль (write-only, в vault)</label><input type="password" id="cw-pass" style="width:200px" autocomplete="new-password"></div>'+
+    '<div class="btns" style="margin-top:10px">'+
+    '<button class="st" onclick="cwTest()">Проверить соединение</button>'+
+    '<span id="cw-test" style="font-size:12px"></span></div>'+
+    '<div id="cw-caps" style="margin-top:8px;font-size:12px"></div>'+
+    '<div class="btns" style="margin-top:10px"><button class="open" onclick="cwStep(3)">Далее</button></div></div>'+
+    '<div id="cw-s3" style="display:none">'+
+    '<div class="fld"><label>Чекпоинт</label><select id="cw-cp" style="width:260px">'+
+    cps.map(k=>'<option value="'+k+'">'+_cpLabel(k)+'</option>').join('')+'</select></div>'+
+    '<div class="fld"><label>Название</label><input type="text" id="cw-label" style="width:260px" placeholder="Камера въезда"></div>'+
+    '<div class="fld"><label>Приоритет ANPR</label><select id="cw-lpr" style="width:320px">'+
+    '<option value="off">off — локальный LPR основной</option><option value="on">on — камера приоритетнее</option></select></div>'+
+    '<div class="btns" style="margin-top:12px"><button class="open" onclick="cwSave()">Сохранить камеру</button></div>'+
+    '</div>'+
+    '<div id="cw-err" style="margin-top:10px;color:#ff8f8f;font-size:13px"></div>'+
+    '</div>';
+  document.body.appendChild(ov);
+}
+function cwStep(n){
+  document.getElementById('cw-step').textContent = n;
+  ['1','2','3'].forEach(i=>{ const el = document.getElementById('cw-s'+i); if(el) el.style.display = (i===String(n))?'block':'none'; });
+}
+async function cwTest(){
+  const out = document.getElementById('cw-test');
+  const capsEl = document.getElementById('cw-caps');
+  const errEl = document.getElementById('cw-err');
+  errEl.textContent = '';
+  if(capsEl) capsEl.textContent = '';
+  out.textContent = 'проверяю…'; out.style.color = '#8fa1b8';
+  const body = {plugin_id: document.getElementById('cw-vendor').value,
+    host: document.getElementById('cw-host').value.trim(),
+    port: parseInt(document.getElementById('cw-port').value||'0',10),
+    user: document.getElementById('cw-user').value,
+    password: document.getElementById('cw-pass').value};
+  try{
+    const r = await fetch('/api/cameras/test_connection', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(j.detail||r.status);
+    if(j.status !== 'ok') throw new Error(j.message||'нет связи');
+    const dev = j.device||{};
+    out.textContent = '✓ '+(dev.model||'OK')+(dev.serial?' · '+dev.serial:'')+(dev.fw?' · '+dev.fw:'');
+    out.style.color = '#7fd79a';
+    window._cwCaps = j.capabilities||{};
+    if(capsEl) capsEl.innerHTML = _capBadges(window._cwCaps);
+  }catch(e){
+    out.textContent = '✗ '+e.message; out.style.color = '#ff8f8f';
+  }
+}
+async function cwSave(){
+  const errEl = document.getElementById('cw-err');
+  errEl.textContent = '';
+  const body = {
+    checkpoint: document.getElementById('cw-cp').value,
+    label: document.getElementById('cw-label').value.trim(),
+    plugin_id: document.getElementById('cw-vendor').value,
+    host: document.getElementById('cw-host').value.trim(),
+    port: parseInt(document.getElementById('cw-port').value||'0',10),
+    user: document.getElementById('cw-user').value,
+    password: document.getElementById('cw-pass').value,
+    lpr_priority: document.getElementById('cw-lpr').value,
+    io_mapping: {},
+    capabilities: window._cwCaps||null
+  };
+  if(!body.checkpoint){ errEl.textContent = 'Выберите чекпоинт'; return; }
+  if(body.plugin_id && !body.host){ errEl.textContent = 'Укажите IP камеры'; return; }
+  const r = await fetch('/api/cameras', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok){ errEl.textContent = (j.detail||r.status); return; }
+  document.getElementById('cw-ov').remove();
+  loadCfg();
 }
 function cpAddCam(){
   _cfg.cameras = _cfg.cameras||{};
@@ -2433,6 +2682,15 @@ function collectCfgV3(){
   for(const cam of Object.keys(out.cameras||{})){
     const cbs = document.querySelectorAll('input[data-roles="'+cam+'"]:checked');
     if(cbs.length) out.cameras[cam].roles = [...cbs].map(c=>c.value);
+    const m = out.cameras[cam].io_mapping;
+    if(m && typeof m === 'object'){
+      for(const side of ['di','do']){
+        if(!m[side] || typeof m[side] !== 'object') continue;
+        for(const k of Object.keys(m[side])) if(m[side][k]===''||m[side][k]==null) delete m[side][k];
+        if(!Object.keys(m[side]).length) delete m[side];
+      }
+      if(!Object.keys(m).length) delete out.cameras[cam].io_mapping;
+    }
   }
   const codes = [...document.querySelectorAll('#cfg-formats input:checked')].map(i=>i.dataset.fmt);
   if(out.anpr) out.anpr.formats = codes.join(',');
@@ -3038,6 +3296,228 @@ def make_app(app: AppState) -> FastAPI:
         except Exception:  # noqa: BLE001
             raise HTTPException(502, "onvif.snapshot: нет ответа камеры")
         return Response(content=data, media_type="image/jpeg")
+
+    # --------------------------------------------- камеры-плагины (ФАЗА 7.8)
+    def _cam_creds_now(cam: str) -> tuple:
+        """Креды камеры (vault → legacy → default). Значения не логгируем."""
+        cam = app._resolve_cam(cam)
+        if app.vault is not None and app.vault.available:
+            u = app.vault.get(f"cam:{cam}:user")
+            pw = app.vault.get(f"cam:{cam}:pass")
+            if u is None and pw is None:
+                u = app.vault.get("creds:__default__:user") or ""
+                pw = app.vault.get("creds:__default__:pass") or ""
+            return u or "", pw or ""
+        from .creds import creds_for, read_file
+        parsed = read_file(app._creds_path())
+        user, _, pw = creds_for(cam, parsed).partition(":")
+        return user or "", pw
+
+    @api.get("/api/cam-plugins", dependencies=[Depends(_check_auth)])
+    def cam_plugins_list():
+        """Реестр vendor-плагинов камер (встроенные + plugins/, kind=camera)."""
+        from .cam_plugins import CAMERA_REGISTRY
+        out = []
+        for v in sorted(CAMERA_REGISTRY):
+            m = CAMERA_REGISTRY[v]
+            out.append({"vendor": v, "name": m["name"],
+                        "builtin": m["builtin"], "origin": m["origin"],
+                        "caps": m["caps"]})
+        return {"ok": True, "plugins": out}
+
+    @api.post("/api/cameras/test_connection",
+              dependencies=[Depends(_check_auth)])
+    def cam_test_connection(req: CamTestReq):
+        """Проверка соединения до сохранения (wizard, шаг 2): deviceInfo +
+        capabilities (read-only, < 5 c). user/pass в теле — только для
+        теста; в vault/config попадают только при сохранении."""
+        from .cam_plugins import make_camera
+        cfg = {"host": req.host.strip(), "port": int(req.port or 0) or None,
+               "plugin_id": req.plugin_id}
+        plugin, err = make_camera(cfg, req.user, req.password)
+        if plugin is None:
+            return {"status": "error", "message": err,
+                    "device": {}, "capabilities": {}}
+        t = plugin.test_connection()
+        caps = {}
+        if t.get("ok"):
+            try:
+                caps = plugin.get_capabilities()
+            except Exception:  # noqa: BLE001
+                caps = {}
+        return {"status": "ok" if t.get("ok") else "error",
+                "message": t.get("detail", ""),
+                "device": t.get("device") or {},
+                "capabilities": caps}
+
+    @api.post("/api/cameras/{cam}/test", dependencies=[Depends(_check_auth)])
+    def cam_test_saved(cam: str, req: CamTestSavedReq):
+        """Тест сохранённой камеры (креды из vault, body — только override)."""
+        cam = app._resolve_cam(cam)
+        body = app.current_config()
+        c = (body.get("cameras") or {}).get(cam)
+        if not isinstance(c, dict):
+            raise HTTPException(404, "camera not found")
+        host = (req.host or c.get("host") or "").strip()
+        port = int(req.port or c.get("port") or 0)
+        pid = req.plugin_id or c.get("plugin_id") or ""
+        user = req.user or ""
+        password = req.password or ""
+        if not user and not password:
+            user, password = _cam_creds_now(cam)
+        from .cam_plugins import make_camera
+        plugin, err = make_camera({"host": host, "port": port or None,
+                                   "plugin_id": pid}, user, password)
+        if plugin is None:
+            return {"status": "error", "message": err,
+                    "device": {}, "capabilities": {}}
+        t = plugin.test_connection()
+        caps = {}
+        if t.get("ok"):
+            try:
+                caps = plugin.get_capabilities()
+            except Exception:  # noqa: BLE001
+                caps = {}
+        return {"status": "ok" if t.get("ok") else "error",
+                "message": t.get("detail", ""),
+                "device": t.get("device") or {},
+                "capabilities": caps}
+
+    @api.get("/api/cameras", dependencies=[Depends(_check_auth)])
+    def cam_list():
+        """GET /api/cameras — список камер (v3) + креды (write-only) +
+        статусы подписки (camsvc)."""
+        body = app.current_config()
+        cams = body.get("cameras") or {}
+        creds = app.creds_view()
+        out = []
+        for cid in sorted(cams):
+            c = cams.get(cid) or {}
+            cv = creds.get(cid) or {}
+            out.append({
+                "id": cid,
+                "label": c.get("label", ""),
+                "checkpoint": c.get("checkpoint"),
+                "plugin_id": c.get("plugin_id") or "",
+                "host": c.get("host") or "",
+                "port": c.get("port") or "",
+                "url": c.get("url") or "",
+                "source": c.get("source") or "rtsp",
+                "capabilities": c.get("capabilities") or {},
+                "io_mapping": c.get("io_mapping") or {},
+                "lpr_priority": c.get("lpr_priority") or "off",
+                "has_creds": bool(cv.get("user") or cv.get("has_password")),
+                "cred_user": cv.get("user", ""),
+            })
+        status = {}
+        if app.camsvc is not None:
+            for st in app.camsvc.rebuild_status(app.current_config()):
+                status[st["cam"]] = st
+        return {"ok": True, "cameras": out, "status": status}
+
+    @api.post("/api/cameras", dependencies=[Depends(_check_auth)])
+    def cam_add(req: CamAddReq):
+        """Wizard: добавить камеру (checkpoint/роль + vendor + IP:порт +
+        креды → vault). Сохраняет config (тот же путь, что POST /api/config)."""
+        from .cam_plugins import CAMERA_REGISTRY
+        pid = (req.plugin_id or "").strip()
+        if pid and pid not in CAMERA_REGISTRY:
+            raise HTTPException(
+                400, f"vendor «{pid}» не найден в реестре "
+                     f"(доступно: {', '.join(sorted(CAMERA_REGISTRY))})")
+        if pid and not (req.host or "").strip():
+            raise HTTPException(400, "host обязателен для плагинной камеры")
+        body = app.current_config()
+        cams = body.setdefault("cameras", {})
+        n = 1
+        while f"cam{n}" in cams:
+            n += 1
+        cid = f"cam{n}"
+        c = {"checkpoint": req.checkpoint,
+             "label": req.label or f"Камера {n}",
+             "roles": ["main"], "plugin_id": pid}
+        if pid:
+            c["host"] = req.host.strip()
+            if req.port:
+                c["port"] = int(req.port)
+            c["lpr_priority"] = (req.lpr_priority
+                                 if req.lpr_priority in ("on", "off")
+                                 else "off")
+            if isinstance(req.io_mapping, dict):
+                c["io_mapping"] = req.io_mapping
+        else:
+            c["source"] = req.source if req.source in ("rtsp", "http") else "rtsp"
+            c["url"] = req.url or ""
+        cams[cid] = c
+        if req.user or req.password:
+            if app.vault is not None and app.vault.available:
+                if req.user:
+                    app.vault.put(f"cam:{cid}:user", req.user)
+                if req.password:
+                    app.vault.put(f"cam:{cid}:pass", req.password)
+            else:
+                from .creds import read_file, write_file
+                parsed = read_file(app._creds_path())
+                parsed[cid] = f"{req.user}:{req.password}"
+                write_file(app._creds_path(), parsed, backup=True)
+        ok, errors, extra = app.apply_config(body)
+        if not ok:
+            raise HTTPException(400, "\n".join(errors))
+        return {"ok": True, "id": cid, **extra}
+
+    @api.put("/api/cameras/{cam}", dependencies=[Depends(_check_auth)])
+    def cam_update(cam: str, req: CamUpdateReq):
+        """PUT /api/cameras/{id} — обновление полей камеры (io_mapping,
+        plugin_id, host/port, lpr_priority, label). Креды — отдельно
+        (POST /api/creds). Сохраняет config."""
+        cam = app._resolve_cam(cam)
+        body = app.current_config()
+        cams = body.get("cameras") or {}
+        if cam not in cams or not isinstance(cams.get(cam), dict):
+            raise HTTPException(404, "camera not found")
+        c = cams[cam]
+        if req.plugin_id is not None:
+            from .cam_plugins import CAMERA_REGISTRY
+            pid = req.plugin_id.strip()
+            if pid and pid not in CAMERA_REGISTRY:
+                raise HTTPException(400, f"vendor «{pid}» не найден в реестре")
+            c["plugin_id"] = pid
+        if req.host is not None:
+            c["host"] = req.host.strip()
+        if req.port is not None:
+            if req.port:
+                c["port"] = int(req.port)
+            else:
+                c.pop("port", None)
+        if req.lpr_priority is not None and req.lpr_priority in ("on", "off"):
+            c["lpr_priority"] = req.lpr_priority
+        if req.io_mapping is not None:
+            c["io_mapping"] = req.io_mapping
+        if req.label is not None:
+            c["label"] = req.label
+        if req.capabilities is not None:
+            c["capabilities"] = req.capabilities
+        ok, errors, extra = app.apply_config(body)
+        if not ok:
+            raise HTTPException(400, "\n".join(errors))
+        return {"ok": True, "id": cam, **extra}
+
+    @api.delete("/api/cameras/{cam}", dependencies=[Depends(_check_auth)])
+    def cam_delete(cam: str):
+        """DELETE /api/cameras/{id} — удалить камеру + её креды из vault."""
+        cam = app._resolve_cam(cam)
+        body = app.current_config()
+        cams = body.get("cameras") or {}
+        if cam not in cams:
+            raise HTTPException(404, "camera not found")
+        del cams[cam]
+        if app.vault is not None and app.vault.available:
+            app.vault.delete(f"cam:{cam}:user")
+            app.vault.delete(f"cam:{cam}:pass")
+        ok, errors, extra = app.apply_config(body)
+        if not ok:
+            raise HTTPException(400, "\n".join(errors))
+        return {"ok": True, "id": cam, **extra}
 
 
     @api.post("/api/mock/plate", dependencies=[Depends(_check_auth)])
