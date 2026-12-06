@@ -528,6 +528,25 @@ def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
         _err(errors, "dry_run", "bool")
     if "dev_cams" in cfg and not isinstance(cfg["dev_cams"], bool):
         _err(errors, "dev_cams", "bool")
+    if "lpr" in cfg:
+        lpr = cfg["lpr"]
+        if not isinstance(lpr, dict):
+            _err(errors, "lpr", "объект")
+        else:
+            if "active" in lpr and \
+                    lpr["active"] not in ("fastplate", "paddle"):
+                _err(errors, "lpr.active", "fastplate | paddle")
+            v = lpr.get("ab_test")
+            if v is not None:
+                ok = False
+                if isinstance(v, str):
+                    vs = v.strip().lower()
+                    ok = vs in ("off", "false") or (
+                        vs.isdigit() and 0 <= int(vs) <= 100)
+                elif isinstance(v, int) and not isinstance(v, bool):
+                    ok = 0 <= v <= 100
+                if not ok:
+                    _err(errors, "lpr.ab_test", "off | 0..100 (доля %)")
     if "api" in cfg:
         api = cfg["api"]
         if not isinstance(api, dict):

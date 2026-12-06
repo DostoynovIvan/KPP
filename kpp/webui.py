@@ -25,6 +25,9 @@ from .config_schema import changed_paths, validate_config
 from .db import Repo
 from .events import CPCfg, EventEngine
 from .plate import normalize_plate
+from .lpr import (CATALOG, LPRStats, SECOND_READER, ab_share,
+                  active_reader, create_dataset, delete_dataset,
+                  env_model, export_zip, list_datasets, reader_status)
 from .vault import Vault, vault_enabled
 
 MASK = "••••"
@@ -59,6 +62,8 @@ def classify_restart(old: dict, new: dict) -> list[str]:
             continue  # hot (kpp-shadow перечитывает config)
         if parts[0] == "dwell":
             continue  # hot (7.4: engine.set_dwell — overstay + policy)
+        if parts[0] == "lpr":
+            continue  # hot (7.5: kpp-shadow перечитывает lpr.* — active/A-B)
         if parts[0] == "anpr":
             u = (RESTART_ANPR_WEB if len(parts) > 1 and parts[1] in
                  ("formats", "detector_conf_threshold") else RESTART_ANPR_FEED)
@@ -86,6 +91,8 @@ def _classify_restart_v3(old: dict, new: dict) -> list[str]:
             continue  # hot (kpp-shadow перечитывает config)
         if parts[0] == "dwell":
             continue  # hot (7.4: engine.set_dwell — overstay + policy)
+        if parts[0] == "lpr":
+            continue  # hot (7.5: kpp-shadow перечитывает lpr.* — active/A-B)
         if parts[0] == "api":
             continue  # hot (7.3: флаг /v1 + rate-limit применяются сразу)
         if parts[0] == "anpr":
@@ -98,6 +105,63 @@ def _classify_restart_v3(old: dict, new: dict) -> list[str]:
         if u not in units:
             units.append(u)
     return units
+
+
+def _lpr_ab_report(repo) -> dict:
+    """Faza 7.5: A/B-сравнение из KPP_CROSSINGS (90 дней).
+
+    Подтверждённые = in_db (номер в KPP_CARS). Основной reader — активный
+    (номер в строке проезда = его чтение, поэтому main_acc на
+    подтверждённых = 1.0 по построению); второй — second_result (paddle).
+    Сравнение — по нормализованным номерам + latency/conf из second_result.
+    """
+    import time as _t
+    now = _t.time()
+    try:
+        rows = repo.query_crossings(now - 90 * 86400, now + 60, limit=5000)
+    except Exception:  # noqa: BLE001
+        return {"n": 0, "n_confirmed": 0}
+    n = n_conf = 0
+    s_match = 0
+    s_conf = 0.0
+    s_lat = 0.0
+    m_conf = 0.0
+    m_lat = 0.0
+    second_reader = SECOND_READER
+    for c in rows:
+        if not c.second_result:
+            continue
+        try:
+            sr = json.loads(c.second_result)
+        except (ValueError, TypeError):
+            continue
+        n += 1
+        second_reader = sr.get("reader") or second_reader
+        m_conf += float(c.conf or 0.0)
+        # latency основного — в строке нет (хранится только second); в
+        # отчёте latency основного — из live-статистики (stats), здесь None.
+        if c.in_db:
+            n_conf += 1
+            try:
+                from .plate import normalize_plate as _np
+                if sr.get("available") and _np(sr.get("text") or "") == _np(c.plate):
+                    s_match += 1
+            except Exception:  # noqa: BLE001
+                pass
+        if sr.get("available"):
+            s_conf += float(sr.get("conf") or 0.0)
+            s_lat += float(sr.get("latency_ms") or 0.0)
+    return {
+        "n": n,
+        "n_confirmed": n_conf,
+        "main_acc": 1.0 if n_conf else None,   # см. док: по построению
+        "second_acc": round(s_match / n_conf, 3) if n_conf else None,
+        "main_avg_conf": round(m_conf / n, 3) if n else None,
+        "second_avg_conf": round(s_conf / n, 3) if n else None,
+        "main_avg_latency_ms": None,            # из stats (live)
+        "second_avg_latency_ms": round(s_lat / n, 1) if n else None,
+        "second_reader": second_reader,
+    }
 
 
 class AppState:
@@ -150,6 +214,12 @@ class AppState:
         api0 = (raw_config or config or {}).get("api") or {}
         self.v1_enabled = bool(api0.get("enabled", True)) \
             if isinstance(api0, dict) else True
+        # Faza 7.5: live-статистика LPR (LPR-таб); shadow-процесс
+        # наполняет свой экземпляр, в kpp-процессе — только чтение
+        # (stats виден из /api/lpr; в live shadow и kpp — разные процессы,
+        # статистика shadow-инстанса отображается после его запуска —
+        # см. док: dev-сервер без shadow — пусто).
+        self.lpr_stats = LPRStats()
         self.restart_token = uuid.uuid4().hex
         self.last_save = None          # {ts, actor, paths}
         # фАЗА 7.1b: self._cfg — config с диска как есть (v3 при disk v3);
@@ -687,6 +757,7 @@ HTML = """<!doctype html>
  <div class="tab" onclick="showTab(3)">DI</div>
  <div class="tab" onclick="showTab(4)">Настройки</div>
  <div class="tab" onclick="showTab(5)">Аналитика</div>
+ <div class="tab" onclick="showTab(6)">LPR</div>
 </div>
 
 <div id="tab0">
@@ -1146,13 +1217,170 @@ HTML = """<!doctype html>
  </div>
 </div>
 
+<div id="tab6" class="hidden">
+ <div class="card">
+  <h3 style="margin:0 0 8px">LPR-модели (плагинные readers)</h3>
+  <div id="lpr-env" class="hint" style="margin-top:0;font-weight:700"></div>
+  <div class="hint" style="margin-top:2px">Смена — без правки ядра (config lpr.active, hot: kpp-shadow перечитывает на каждом цикле). Текущая live-модель fast-plate-ocr — из env KPP_LPR_MODEL.</div>
+  <div id="lpr-cards" class="grid" style="margin-top:10px">…</div>
+ </div>
+ <div class="grid" style="margin-top:12px">
+  <div class="card" style="margin:0">
+   <h3 style="margin:0 0 6px">A/B-тест</h3>
+   <div style="font-size:13px;margin-bottom:6px">Доля проездов, которую прогоняет <b>второй</b> reader (paddle-задел): hash-номера — стабильно. Результат хранится рядом (second_result).</div>
+   <select id="lpr-ab" style="width:120px;background:#16202f;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 8px">
+    <option value="off">выкл</option><option value="50">50/50</option><option value="100">100%</option>
+   </select>
+   <button onclick="lprAbSave()" style="margin-left:6px;background:#233;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 10px;cursor:pointer">Применить</button>
+   <div id="lpr-ab-status" class="lamp-txt" style="margin-top:6px"></div>
+   <div id="lpr-ab-report" style="margin-top:10px">…</div>
+  </div>
+  <div class="card" style="margin:0">
+   <h3 style="margin:0 0 6px">Live-статистика (shadow)</h3>
+   <div id="lpr-stats">…</div>
+  </div>
+ </div>
+ <div class="card" style="margin-top:12px">
+  <h3 style="margin:0 0 6px">Датасет для fine-tune (из подтверждённых проездов)</h3>
+  <div class="hint" style="margin-top:0">Подтверждённый проезд = номер в базе KPP_CARS (in_db) + сохранённый кроп (shadow/crops). Формат — fast-plate-ocr fine-tune CSV. Как дообучить — .docs/lpr-training.md.</div>
+  <div style="margin-top:8px">
+   <span>Имя</span>
+   <input id="ds-name" placeholder="например 2026-12-entry" style="width:220px;background:#16202f;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 8px;font-size:13px">
+   <span>Период</span>
+   <select id="ds-days" style="background:#16202f;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 8px"><option value="1">1 день</option><option value="7" selected>7 дней</option><option value="30">30 дней</option><option value="90">90 дней</option></select>
+   <span>Чекпоинт</span>
+   <select id="ds-cp" style="background:#16202f;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 8px"><option value="">оба</option><option value="entry">въезд</option><option value="exit">выезд</option></select>
+   <button onclick="dsCreate()" style="background:#233;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 10px;cursor:pointer">Создать</button>
+   <span id="ds-status" class="lamp-txt" style="margin-left:8px"></span>
+  </div>
+  <table id="ds-list" style="margin-top:10px"></table>
+ </div>
+</div>
+
 <script>
 function showTab(n){
   document.querySelectorAll('.tabs .tab').forEach((t,i)=>t.classList.toggle('on', i===n));
-  for(let i=0;i<6;i++) document.getElementById('tab'+i).classList.toggle('hidden', i!==n);
+  for(let i=0;i<7;i++) document.getElementById('tab'+i).classList.toggle('hidden', i!==n);
   if(n===3) loadDi();
   if(n===4) loadCfg();
   if(n===5) loadAnalytics();
+  if(n===6) loadLpr();
+}
+// ---- Faza 7.5: LPR-таб (readers / A-B / датасеты)
+async function loadLpr(){
+  try{
+    const r = await fetch('/api/lpr'); const j = await r.json();
+    document.getElementById('lpr-env').textContent = 'live-модель (env KPP_LPR_MODEL): ' + j.env_model;
+    const gc = document.getElementById('lpr-cards');
+    gc.innerHTML = '';
+    for(const rd of j.readers){
+      const st = rd.status || {};
+      const d = document.createElement('div');
+      d.className = 'card'; d.style.margin = '0';
+      let html = '<div style="font-weight:700;font-size:15px">'+ rd.name +
+        (rd.active ? ' <span class="tag ok">активная</span>' : '') + '</div>' +
+        '<div class="hint" style="margin-top:2px">'+ rd.desc + '</div>' +
+        '<table style="margin-top:6px"><tr><td>версия</td><td>'+(st.version||'—')+'</td>' +
+        '<td>лицензия</td><td>'+ rd.license +'</td></tr>' +
+        '<tr><td>форматы</td><td colspan="3">'+ rd.formats.join(', ') +'</td></tr>' +
+        '<tr><td>двигатель</td><td colspan="3">'+ rd.engine +'</td></tr></table>' +
+        (st.available
+          ? '<div class="hint" style="margin-top:6px">установлен</div>'
+          : '<div class="hint" style="margin-top:6px;color:#e2a3a3">'+(st.detail||'не установлен')+'</div>') +
+        (!rd.active ? '<button data-lpr-act="'+ rd.id +'" style="margin-top:8px;background:#233;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:4px 10px;cursor:pointer">сделать активной</button>' : '');
+      d.innerHTML = html;
+      gc.appendChild(d);
+    }
+    // A/B: выборка + отчёт + live-статистика + датасеты
+    document.getElementById('lpr-ab').value = j.ab_test || 'off';
+    const ab = j.ab_report || {};
+    const ar = document.getElementById('lpr-ab-report');
+    if(ab.n){
+      ar.innerHTML = '<table><tr><th>показатель</th><th>основной</th><th>второй ('+ab.second_reader+')</th></tr>' +
+        '<tr><td>проездов с A/B</td><td colspan="2">'+ab.n+' (подтверждено: '+ab.n_confirmed+')</td></tr>' +
+        '<tr><td>accuracy на подтверждённых</td><td>'+(ab.main_acc==null?'—':Math.round(ab.main_acc*100)+'%')+'</td><td>'+(ab.second_acc==null?'—':Math.round(ab.second_acc*100)+'%')+'</td></tr>' +
+        '<tr><td>средний conf</td><td>'+(ab.main_avg_conf==null?'—':ab.main_avg_conf)+'</td><td>'+(ab.second_avg_conf==null?'—':ab.second_avg_conf)+'</td></tr>' +
+        '<tr><td>средняя latency, мс</td><td>'+(ab.main_avg_latency_ms==null?'—':ab.main_avg_latency_ms)+'</td><td>'+(ab.second_avg_latency_ms==null?'—':ab.second_avg_latency_ms)+'</td></tr></table>' +
+        '<div class="hint" style="margin-top:6px">Основной = активный reader (номер в строке проезда — его чтение). Второй — '+ (j.second_reader||'') +', доля lpr.ab_test.</div>';
+    } else {
+      ar.innerHTML = '<div class="hint">A/B-данных пока нет (lpr.ab_test выключен или ещё не было проездов с кропом).</div>';
+    }
+    const s = j.stats || {};
+    document.getElementById('lpr-stats').innerHTML =
+      '<table><tr><td>LPR-прогонов</td><td>'+(s.n_main||0)+'</td></tr>' +
+      '<tr><td>средняя latency, мс</td><td>'+(s.main_avg_latency_ms==null?'—':s.main_avg_latency_ms)+'</td></tr>' +
+      '<tr><td>средний conf</td><td>'+(s.main_avg_conf==null?'—':s.main_avg_conf)+'</td></tr>' +
+      '<tr><td>A/B прогонов</td><td>'+(s.n_ab||0)+'</td></tr>' +
+      '<tr><td>A/B средняя latency, мс</td><td>'+(s.ab_avg_latency_ms==null?'—':s.ab_avg_latency_ms)+'</td></tr></table>' +
+      '<div class="hint" style="margin-top:6px">Наполняется kpp-shadow в live-режиме (dev-сервер без shadow — пусто).</div>';
+    const tb = document.getElementById('ds-list');
+    while(tb.rows.length > 0) tb.deleteRow(-1);
+    const head = document.createElement('tr');
+    head.innerHTML = '<th>имя</th><th>кропов</th><th>номеров</th><th>создан</th><th></th>';
+    tb.appendChild(head);
+    for(const ds of (j.datasets||[])){
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td><b>'+ds.name+'</b></td><td>'+ds.n_crops+'</td><td>'+ds.plates+'</td>' +
+        '<td>'+(ds.created_ts?new Date(ds.created_ts*1000).toLocaleString('ru'):'—')+'</td>' +
+        '<td></td>';
+      const td = tr.lastElementChild;
+      const bExp = document.createElement('button');
+      bExp.textContent = 'экспорт zip';
+      bExp.style.cssText = 'margin-right:6px;background:#233;color:#dfe8f5;border:1px solid #3a4a63;border-radius:6px;padding:3px 8px;cursor:pointer';
+      bExp.onclick = function(){ dsExport(ds.name); };
+      const bDel = document.createElement('button');
+      bDel.textContent = 'удалить';
+      bDel.style.cssText = 'background:#3a2530;color:#e2a3a3;border:1px solid #5a3540;border-radius:6px;padding:3px 8px;cursor:pointer';
+      bDel.onclick = function(){ dsDelete(ds.name); };
+      td.appendChild(bExp); td.appendChild(bDel);
+      tb.appendChild(tr);
+    }
+    // кнопки «сделать активной» (data-lpr-act)
+    document.querySelectorAll('[data-lpr-act]').forEach(function(b){
+      b.onclick = function(){ lprSetActive(b.getAttribute('data-lpr-act')); };
+    });
+  }catch(e){ console.error('loadLpr', e); }
+}
+async function _cfgSetLpr(key, value){
+  const r = await fetch('/api/config'); const j = await r.json();
+  j.config.lpr = j.config.lpr || {};
+  j.config.lpr[key] = value;
+  const p = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(j.config)});
+  const pj = await p.json();
+  return {ok: p.ok, j: pj};
+}
+async function lprSetActive(id){
+  if(!confirm('Сделать «'+id+'» активной? Применяется kpp-shadow без рестарта (новые чтения).')) return;
+  const {ok, j} = await _cfgSetLpr('active', id);
+  const st = document.getElementById('lpr-ab-status');
+  st.textContent = ok ? 'Активная модель: '+id+' (hot, без рестарта)' : 'Ошибка: '+(j.detail||'');
+  st.className = 'lamp-txt ' + (ok ? 'ok' : 'bad');
+  loadLpr();
+}
+async function lprAbSave(){
+  const v = document.getElementById('lpr-ab').value;
+  const {ok, j} = await _cfgSetLpr('ab_test', v);
+  const st = document.getElementById('lpr-ab-status');
+  st.textContent = ok ? 'A/B: ' + (v==='off' ? 'выкл' : v + '%') + ' (hot, без рестарта)' : 'Ошибка: ' + (j.detail||'');
+  st.className = 'lamp-txt ' + (ok ? 'ok' : 'bad');
+  loadLpr();
+}
+async function dsCreate(){
+  const body = {name: document.getElementById('ds-name').value.trim(),
+                days: parseInt(document.getElementById('ds-days').value, 10),
+                cp: document.getElementById('ds-cp').value || null};
+  const st = document.getElementById('ds-status');
+  const r = await fetch('/api/lpr/dataset', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json();
+  st.textContent = r.ok ? ('создан: '+j.n+' кропов, '+j.plates+' номеров' + (j.skipped ? ' (пропущено '+j.skipped+')' : '')) : ('Ошибка: '+(j.error||''));
+  st.className = 'lamp-txt ' + (r.ok ? 'ok' : 'bad');
+  loadLpr();
+}
+function dsExport(name){ window.open('/api/lpr/dataset/export?name='+encodeURIComponent(name), '_blank'); }
+async function dsDelete(name){
+  if(!confirm('Удалить датасет «'+name+'» (кропы + CSV)?')) return;
+  await fetch('/api/lpr/dataset?name='+encodeURIComponent(name), {method:'DELETE'});
+  loadLpr();
 }
 async function act(cp, kind){
   const r = await fetch('/api/'+cp+'/'+kind, {method:'POST', headers:{'Content-Type':'application/json'},
@@ -2597,6 +2825,76 @@ def make_app(app: AppState) -> FastAPI:
         st["last_captured"] = make_result(req.plate, req.confidence,
                                           rect=(200, 140, 440, 190))
         st["last_plate_ts"] = time.time()
+        return {"ok": True}
+
+    # ---- LPR (Faza 7.5): readers / A-B / датасеты ----
+    @api.get("/api/lpr", dependencies=[Depends(_check_auth)])
+    def lpr_status():
+        cfg = app.current_config()
+        active = active_reader(cfg)
+        share = ab_share(cfg)
+        st = reader_status()
+        readers = []
+        for rid, meta in CATALOG.items():
+            card = dict(meta)
+            card["status"] = st.get(rid, {"available": False,
+                                           "version": "", "detail": ""})
+            card["active"] = (rid == active)
+            readers.append(card)
+        return {
+            "active": active, "ab_test": share, "env_model": env_model(),
+            "second_reader": SECOND_READER, "readers": readers,
+            "stats": app.lpr_stats.summary(),
+            "ab_report": _lpr_ab_report(app.repo),
+            "datasets": list_datasets(),
+        }
+
+    @api.post("/api/lpr/dataset", dependencies=[Depends(_check_auth)])
+    async def lpr_ds_create(request: Request):
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            raise HTTPException(400, "body: JSON")
+        if not isinstance(body, dict):
+            raise HTTPException(400, "body: объект")
+        name = body.get("name")
+        if not isinstance(name, str) or not name:
+            raise HTTPException(400, "name: непустая строка")
+        days = body.get("days", 7)
+        try:
+            days = float(days)
+        except (TypeError, ValueError):
+            days = 7.0
+        days = max(0.25, min(days, 365))
+        cp = body.get("cp")
+        cp = cp if cp in ("entry", "exit") else None
+        now = time.time()
+        res = create_dataset(app.repo, name, now - days * 86400, now,
+                             cp=cp)
+        if res.get("ok"):
+            app.repo.add_event("lpr_dataset_created", actor="ui",
+                               detail=f"{name}: {res['n']} crops, "
+                                      f"{res['plates']} plates")
+        if not res.get("ok"):
+            raise HTTPException(400, res.get("error") or "датасет не создан")
+        return res
+
+    @api.get("/api/lpr/dataset/export", dependencies=[Depends(_check_auth)])
+    def lpr_ds_export(name: str):
+        data = export_zip(name)
+        if data is None:
+            raise HTTPException(404, "датасет не найден")
+        return Response(
+            content=data, media_type="application/zip",
+            headers={"Content-Disposition":
+                     f'attachment; filename="{name}.zip"'})
+
+    @api.delete("/api/lpr/dataset", dependencies=[Depends(_check_auth)])
+    def lpr_ds_delete(name: str):
+        if not delete_dataset(name):
+            raise HTTPException(404, "датасет не найден")
+        app.repo.add_event("lpr_dataset_deleted", actor="ui",
+                           detail=name)
         return {"ok": True}
 
     @api.post("/api/{cp}/{kind}", dependencies=[Depends(_check_auth)])
