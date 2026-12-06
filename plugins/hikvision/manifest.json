@@ -1,0 +1,10 @@
+{
+  "kind": "camera",
+  "vendor": "hikvision",
+  "name": "Hikvision (ISAPI)",
+  "version": "1.0",
+  "module": "plugin.py",
+  "caps": {"embedded_anpr": true, "di": true, "do": true, "ptz": true, "snapshot": true},
+  "io": {"di": 4, "do": 2},
+  "deps": []
+}
