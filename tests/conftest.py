@@ -43,3 +43,25 @@ def make_env(auto_open: bool = False, t0: float = 1_000_000.0):
 
 def seed_allowed_car(repo, plate="A123BB196"):
     repo.upsert_car(plate, driver="Иванов И.И.", allowed=True)
+
+
+# ---------------------------------------------------------------------------
+# Mark-слои (.docs/test-strategy.md): автоприсвоение по пути, без изменения
+# логики тестов. Явные mark'и в файле имеют приоритет.
+_SLOW_MARKS = ("lpr", "feed", "live", "e2e")
+
+
+def pytest_collection_modifyitems(config, items):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for it in items:
+        if any(it.get_closest_marker(m) for m in _SLOW_MARKS):
+            continue
+        rel = os.path.relpath(str(it.fspath), root)
+        base = os.path.basename(str(it.fspath))
+        if rel.replace(os.sep, "/").startswith("tests/e2e/") \
+                or base.startswith("test_e2e"):
+            it.add_marker("e2e")
+        elif "test_integration_mock" in base:
+            it.add_marker("mock")
+        else:
+            it.add_marker("unit")

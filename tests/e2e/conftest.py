@@ -1,0 +1,104 @@
+# -*- coding: utf-8 -*-
+"""E2E-фикстуры: настоящий kpp-сервис (dev-конфиг) на 127.0.0.1:порт.
+
+НИЧЕГО живого: InMemoryRepo, MockSource-камеры, dry_run, modbus disabled.
+Живые системы (Firebird/Modbus/RTSP) не подключаются.
+"""
+import base64
+import os
+import socket
+import sys
+import threading
+import time
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
+
+USER, PASS = "e2e", "e2e-pass-12345"
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def dev_config(port: int) -> dict:
+    return {
+        "dry_run": True,
+        "dev_cams": True,
+        "dev_cars": [{"plate": "A123BB196", "driver": "Тест Т.Т.",
+                      "allowed": True}],
+        "modbus": {"enabled": False},
+        "checkpoints": {
+            "entry": {"kind": "entry", "open_relay": 1, "close_relay": 0,
+                      "di_before": 0, "di_after": 1, "max_open_s": 120,
+                      "dedupe_s": 2, "capture_ttl_s": 30},
+            "exit": {"kind": "exit", "open_relay": 2, "close_relay": 3,
+                     "di_before": 2, "di_after": 3, "max_open_s": 120,
+                     "dedupe_s": 2, "capture_ttl_s": 30},
+        },
+        "cameras": {},
+        "ui": {"host": "127.0.0.1", "port": port, "user": USER, "pass": PASS},
+    }
+
+
+@pytest.fixture(scope="session")
+def kpp_server():
+    from kpp.main import build
+    import uvicorn
+
+    port = _free_port()
+    app, _ui, _rec, _repo = build(dev_config(port))
+    cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(cfg)
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    base_url = f"http://127.0.0.1:{port}"
+    # ждём готовности (TCP)
+    for _ in range(100):
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+            s.close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        raise RuntimeError("kpp e2e server не поднялся")
+    yield {"base_url": base_url,
+           "auth": "Basic " + base64.b64encode(
+               f"{USER}:{PASS}".encode()).decode()}
+    server.should_exit = True
+    th.join(timeout=10)
+
+
+@pytest.fixture(scope="module")
+def pw():
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        yield p
+
+
+@pytest.fixture()
+def page(pw, kpp_server):
+    """Browser page с inject-аутом (Basic) на все запросы и сбором pageerror."""
+    browser = pw.chromium.launch(headless=True)
+    ctx = browser.new_context()
+    auth = kpp_server["auth"]
+    ctx.route("**/*", lambda route: route.continue_(
+        headers={**route.request.headers, "Authorization": auth}))
+    pg = ctx.new_page()
+    errors: list[str] = []
+    pg.on("pageerror", lambda err: errors.append(str(err)))
+    pg._test_errors = errors  # noqa: SLF001 — доступ тестам
+    yield pg
+    ctx.close()
+    browser.close()
+
+
+def api_get(ctx, url: str, headers: dict | None = None):
+    return ctx.request.get(url, headers=headers or {})
