@@ -29,3 +29,4 @@ config.example.json.bak*
 secrets.db
 secrets.db-wal
 secrets.db-shm
+kpp/datasets/
