@@ -111,11 +111,14 @@ class Event:
 
 @dataclass
 class DiEvent:
-    """Изменение состояния DI (KPP_DI_EVENTS): каждое замыкание/размыкание."""
+    """Изменение состояния DI (KPP_DI_EVENTS): каждое замыкание/размыкание.
+    ФАЗА 7.8: source — источник ("" — modbus DI-контроллер, "camera:<id>:<port>")
+    для DI-событий с камер."""
     ts: float
     di: int
     state: int            # 1 = замкнуто, 0 = разомкнуто
     id: int = 0
+    source: str = ""
 
 
 INCIDENT_KINDS = {
@@ -125,19 +128,28 @@ INCIDENT_KINDS = {
 
 
 def ensure_kpp_di_events(repo) -> None:
-    """Additive: создать KPP_DI_EVENTS + генератор, если нет (Firebird)."""
+    """Additive: создать KPP_DI_EVENTS + генератор, если нет (Firebird).
+    ФАЗА 7.8: колонка SOURCE (varchar(128)) — additive ALTER, идемпотентно."""
     if not hasattr(repo, "_conn"):
         return  # InMemory — не нужно
     ddl = ("create table KPP_DI_EVENTS ("
-           " ID bigint, TS bigint, DI smallint, STATE smallint)")
+           " ID bigint, TS bigint, DI smallint, STATE smallint,")
     with repo._conn() as conn:
         cur = conn.cursor()
         cur.execute("select count(*) from rdb$relations "
                     "where rdb$relation_name='KPP_DI_EVENTS'")
         if cur.fetchone()[0] == 0:
-            cur.execute(ddl)
+            cur.execute(ddl + " SOURCE varchar(128))")
             cur.execute("create generator GEN_KPP_DI_EVENTS_ID")
             cur.execute("create index IDX_KPP_DI_EVENTS_TS on KPP_DI_EVENTS (TS)")
+            conn.commit()
+            return
+        cur.execute("select count(*) from rdb$columns "
+                    "where rdb$relation_name='KPP_DI_EVENTS' "
+                    "and upper(rdb$column_name)='SOURCE'")
+        if cur.fetchone()[0] == 0:
+            cur.execute("alter table KPP_DI_EVENTS "
+                        "add column SOURCE varchar(128)")
             conn.commit()
 
 
@@ -323,8 +335,10 @@ class InMemoryRepo:
                 and (kinds is None or e.kind in kinds)]
 
     # ---- DI-история (замыкания/размыкания DI0–3)
-    def add_di_event(self, ts: float, di: int, state: int) -> DiEvent:
-        e = DiEvent(ts=ts, di=di, state=1 if state else 0, id=self._next_id())
+    def add_di_event(self, ts: float, di: int, state: int,
+                     source: str = "") -> DiEvent:
+        e = DiEvent(ts=ts, di=di, state=1 if state else 0, id=self._next_id(),
+                    source=source or "")
         self._di_events.append(e)
         return e
 
@@ -708,28 +722,33 @@ class FirebirdRepo:
         return out
 
     # ---- DI-история (замыкания/размыкания DI0–3)
-    def add_di_event(self, ts: float, di: int, state: int) -> DiEvent:
+    def add_di_event(self, ts: float, di: int, state: int,
+                     source: str = "") -> DiEvent:
         with self._conn() as conn:
             cur = conn.cursor()
             cur.execute("select gen_id(GEN_KPP_DI_EVENTS_ID, 1) from rdb$database")
             eid = cur.fetchone()[0]
             cur.execute(
-                "insert into KPP_DI_EVENTS (ID, TS, DI, STATE) values (?,?,?,?)",
-                [eid, int(ts * 1000), int(di), 1 if state else 0])
+                "insert into KPP_DI_EVENTS (ID, TS, DI, STATE, SOURCE) "
+                "values (?,?,?,?,?)",
+                [eid, int(ts * 1000), int(di), 1 if state else 0,
+                 (source or "")[:120]])
             conn.commit()
-        return DiEvent(ts=ts, di=int(di), state=1 if state else 0, id=eid)
+        return DiEvent(ts=ts, di=int(di), state=1 if state else 0, id=eid,
+                       source=source or "")
 
     def recent_di_events(self, n: int = 200) -> list[DiEvent]:
         n = int(n)
         with self._conn() as conn:
             cur = conn.cursor()
             cur.execute(
-                "select first %d ID, TS, DI, STATE from KPP_DI_EVENTS "
+                "select first %d ID, TS, DI, STATE, SOURCE from KPP_DI_EVENTS "
                 "order by TS desc, ID desc" % n)
             out = []
-            for (eid, ts, di, st) in cur.fetchall():
+            for (eid, ts, di, st, src) in cur.fetchall():
                 out.append(DiEvent(ts=(ts or 0) / 1000.0, di=int(di),
-                                   state=1 if st else 0, id=eid))
+                                   state=1 if st else 0, id=eid,
+                                   source=src or ""))
         return out
 
     def di_events_between(self, t0: float, t1: float,
@@ -738,11 +757,12 @@ class FirebirdRepo:
         with self._conn() as conn:
             cur = conn.cursor()
             cur.execute(
-                "select first %d ID, TS, DI, STATE from KPP_DI_EVENTS "
+                "select first %d ID, TS, DI, STATE, SOURCE from KPP_DI_EVENTS "
                 "where TS >= ? and TS < ? order by TS" % int(limit),
                 [int(t0 * 1000), int(t1 * 1000)])
             out = []
-            for (eid, ts, di, st) in cur.fetchall():
+            for (eid, ts, di, st, src) in cur.fetchall():
                 out.append(DiEvent(ts=(ts or 0) / 1000.0, di=int(di),
-                                   state=1 if st else 0, id=eid or 0))
+                                   state=1 if st else 0, id=eid or 0,
+                                   source=src or ""))
         return out

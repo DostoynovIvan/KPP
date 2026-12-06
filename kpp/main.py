@@ -52,7 +52,8 @@ def _build_cfgs(config: dict, auto_open_global: bool):
             second_before=c.get("second_before", "ignore"),
             exit_without_entry=c.get("exit_without_entry", "alarm"),
             entry_no_plate=c.get("entry_no_plate", "log"),
-            cooldown_s=float(c.get("cooldown_s", 5.0)))
+            cooldown_s=float(c.get("cooldown_s", 5.0)),
+            do_action=c.get("do_action", "device"))
     return cfgs
 
 
@@ -165,6 +166,15 @@ def build(config: dict, cfg_path: str | None = None,
                          dwell_policy=(config.get("dwell") or {}).get(
                              "policy", "last"))
 
+    # --- ФАЗА 7.8: камеры-плагины (ICameraPlugin): DI/ANPR события + DO
+    from .cam_plugins import discover_camera_plugins as _disc_cams
+    if cfg_path:
+        for e in _disc_cams(os.path.join(
+                os.path.dirname(os.path.abspath(cfg_path)), "plugins")):
+            if not e["ok"] and e["error"]:
+                logging.getLogger("kpp.cams").info(
+                    "camera plugin %s: %s", e["slug"], e["error"])
+
     # --- камеры (dev_cams=true — mock-камеры без сети)
     use_mock = bool(config.get("dev_cams", False))
     # RTSP-креды per-камера (инъекция in-process; в конфиге — без пароля
@@ -206,6 +216,23 @@ def build(config: dict, cfg_path: str | None = None,
             if v:
                 return v
         return creds_for(name, _creds_parsed)
+
+    # ФАЗА 7.8: CamService — плагинные камеры (DI/ANPR/DO). Креды — те
+    # же, что у RTSP-источника (vault/legacy, per-cam id v3).
+    from .camservice import CamService as _CamSvc
+
+    def _cam_creds(cid: str) -> tuple:
+        s = _cred_for(cid) or ""
+        u, p = (s.split(":", 1) + [""])[:2] if ":" in s else (s, "")
+        return u, p
+
+    _camsvc = _CamSvc(repo=repo, engine=engine, cred_for=_cam_creds)
+    engine.on_do = _camsvc.do_open_for_cp
+    try:
+        _camsvc.rebuild(raw_config if (raw_config or {}).get("schema")
+                        == 3 else config)
+    except Exception as e:  # noqa: BLE001 — сервис стартует и без камер
+        logging.getLogger("kpp.cams").warning("camsvc rebuild: %r", e)
 
     cams = {}
     for name, v in config.get("cameras", {}).items():
@@ -263,6 +290,7 @@ def build(config: dict, cfg_path: str | None = None,
     app.state.app.vault = _boot_vault
     app.di_poller = dip
     app.state.app.driver = driver_obj
+    app.state.app.camsvc = _camsvc      # ФАЗА 7.8
     app.state.app.plugin_status = plugin_status
     return app, ui, recognizer, repo
 

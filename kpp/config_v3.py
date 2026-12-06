@@ -143,6 +143,12 @@ def migrate_v2_to_v3(cfg: dict) -> dict:
             c.setdefault("label", {"entry": "Въезд-камера",
                                    "exit": "Выезд-камера"}.get(k, k))
             c.setdefault("roles", ["main"])
+            # ФАЗА 7.8: плагинные поля (additive, lossless — v2-ключи не
+            # трогаются). plugin_id: "onvif" — если v2 source=onvif, "" —
+            # legacy url-режим (rtsp/http); io_mapping — новое поле.
+            c.setdefault("plugin_id",
+                         "onvif" if c.get("source") == "onvif" else "")
+            c.setdefault("lpr_priority", "off")
         new_cams[f"cam{i}"] = c
     out["cameras"] = new_cams
     # camera-ссылка чекпоинта — по позиции v2-ключа камеры (или None)
@@ -500,10 +506,85 @@ def _validate_v3_checkpoints(errors: list, cps: dict, devices: dict):
                 ("stray_after", ("alarm", "log", "ignore")),
                 ("second_before", ("ignore", "alarm")),
                 ("exit_without_entry", ("alarm", "log")),
-                ("entry_no_plate", ("log", "alarm"))):
+                ("entry_no_plate", ("log", "alarm")),
+                # ФАЗА 7.8: кто открывает шлагбаум (device — modbus-реле,
+                # camera_do — DO камеры, both — оба)
+                ("do_action", ("device", "camera_do", "both"))):
             v = lg.get(key)
             if v is not None and v not in allowed:
                 _err(errors, f"{p}.logic.{key}", " | ".join(allowed))
+
+
+# ------------------------------------------------------------------ cameras 7.8
+# Каталог действий I/O (TASK-06): что можно назначить на порты камеры.
+IO_ACTIONS_DO = ("barrier_open", "barrier_close", "light_on", "light_off",
+                 "custom")
+IO_ACTIONS_DI = ("barrier_trigger", "manual_button", "custom")
+
+
+def _validate_v3_cam_ext(errors: list, cams: dict) -> None:
+    """ФАЗА 7.8: cameras.<id>.{plugin_id, capabilities, io_mapping,
+    lpr_priority} — валидация плагинных полей (additive к _validate_cameras).
+    Порт-нумерация: 1..N (как на устройстве). Несуществующий порт (по
+    capabilities-кэшу) или действие вне каталога — ошибка."""
+    if not isinstance(cams, dict):
+        return
+    for name, c in cams.items():
+        if not isinstance(c, dict):
+            continue
+        p = f"cameras.{name}"
+        pid = c.get("plugin_id")
+        if pid is not None and (not isinstance(pid, str)
+                                or (pid and not pid.replace("_", "").isalnum())):
+            _err(errors, f"{p}.plugin_id",
+                 "vendor из реестра (напр. hikvision) или пусто (legacy url)")
+            pid = ""
+        lp = c.get("lpr_priority")
+        if lp is not None and lp not in ("on", "off"):
+            _err(errors, f"{p}.lpr_priority", "on | off")
+        caps = c.get("capabilities")
+        di_n = do_n = 0
+        if caps is not None:
+            if not isinstance(caps, dict):
+                _err(errors, f"{p}.capabilities", "объект (кэш из discovery)")
+            else:
+                for k in ("di_ports", "do_ports"):
+                    v = caps.get(k)
+                    if v is not None and (not _is_int(v) or v < 0 or v > 64):
+                        _err(errors, f"{p}.capabilities.{k}", "целое 0..64")
+                di_n = caps.get("di_ports") or 0
+                do_n = caps.get("do_ports") or 0
+        iom = c.get("io_mapping")
+        if iom is not None:
+            if not isinstance(iom, dict):
+                _err(errors, f"{p}.io_mapping",
+                     "объект {di: {порт: триггер}, do: {порт: действие}}")
+            else:
+                for side, actions, cap_n in (
+                        ("di", IO_ACTIONS_DI, di_n),
+                        ("do", IO_ACTIONS_DO, do_n)):
+                    m = iom.get(side)
+                    if m is None:
+                        continue
+                    if not isinstance(m, dict):
+                        _err(errors, f"{p}.io_mapping.{side}", "объект порт→действие")
+                        continue
+                    for port, action in m.items():
+                        if (not isinstance(port, str) or not port.isdigit()
+                                or not 1 <= int(port) <= 64):
+                            _err(errors, f"{p}.io_mapping.{side}.{port!r}",
+                                 "порт — целое 1..64 (как на устройстве)")
+                            continue
+                        if action not in actions:
+                            _err(errors, f"{p}.io_mapping.{side}.{port}",
+                                 f"действие из каталога: {', '.join(actions)}")
+                        if cap_n and int(port) > cap_n:
+                            _err(errors, f"{p}.io_mapping.{side}.{port}",
+                                 f"порт не существует на камере "
+                                 f"(capabilities: {side.upper()}×{cap_n})")
+            if iom and not pid:
+                _err(errors, f"{p}.io_mapping",
+                     "I/O без плагина: заполните plugin_id")
 
 
 def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
@@ -581,6 +662,7 @@ def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
 
     if "cameras" in cfg:
         _validate_cameras(errors, cfg["cameras"])
+        _validate_v3_cam_ext(errors, cfg["cameras"])
         for name, c in cfg["cameras"].items():
             if isinstance(c, dict) and "checkpoint" in c and \
                     c["checkpoint"] is not None and \

@@ -42,7 +42,9 @@ RESTART_KPP_SHADOW = "kpp.service + kpp-shadow.service"
 HOT_CP_KEYS = {"dedupe_s", "capture_ttl_s", "max_open_s", "auto_open",
                # фаза 4: логика проезда — hot (engine.reload_cfgs)
                "open_on", "stray_after", "second_before",
-               "exit_without_entry", "entry_no_plate", "cooldown_s"}
+               "exit_without_entry", "entry_no_plate", "cooldown_s",
+               # ФАЗА 7.8: кто открывает шлагбаум (device/camera_do/both)
+               "do_action"}
 
 
 def classify_restart(old: dict, new: dict) -> list[str]:
@@ -88,6 +90,10 @@ def _classify_restart_v3(old: dict, new: dict) -> list[str]:
             continue  # hot (feed перечитывает)
         if parts[0] == "cameras" and len(parts) >= 4 and parts[2] == "osd_mask":
             continue  # hot (cameras.<cam>.osd_mask.*)
+        if parts[0] == "cameras" and len(parts) >= 3 and parts[2] in (
+                "plugin_id", "io_mapping", "lpr_priority", "host", "port",
+                "rtsp_port", "capabilities", "label", "vendor"):
+            continue  # hot (7.8: camsvc переподписывает камеры без рестарта)
         if parts[0] == "checkpoints" and len(parts) >= 4 and parts[2] == "logic" \
                 and parts[3] in HOT_CP_KEYS:
             continue  # hot (checkpoints.<cp>.logic.*)
@@ -193,6 +199,7 @@ class AppState:
         self._cfg_lock = threading.Lock()
         self.watcher = None            # ConfigWatcher (ставит main.py)
         self.di_poller = None          # DIPoller (ставит main.py; hot-rebuild)
+        self.camsvc = None             # ФАЗА 7.8: CamService (ставит main.py)
         # фАЗА 7.3: API-токены + /v1 (tokens.db рядом с config.json, 0600)
         self.tokens = None
         if cfg_path:
@@ -337,7 +344,8 @@ class AppState:
                 second_before=c.get("second_before", "ignore"),
                 exit_without_entry=c.get("exit_without_entry", "alarm"),
                 entry_no_plate=c.get("entry_no_plate", "log"),
-                cooldown_s=float(c.get("cooldown_s", 5.0)))
+                cooldown_s=float(c.get("cooldown_s", 5.0)),
+                do_action=c.get("do_action", "device"))
         sh = cfg.get("shadow", {})
         csrc = sh.get("crossings_source", "shadow") if isinstance(sh, dict) else "shadow"
         if new_cfgs:
@@ -350,6 +358,12 @@ class AppState:
         if self.di_poller is not None:
             try:
                 self.di_poller.rebuild()
+            except Exception:  # noqa: BLE001
+                pass
+        # ФАЗА 7.8: камеры-плагины (hot: plugin_id/io_mapping/lpr_priority/host)
+        if self.camsvc is not None:
+            try:
+                self.camsvc.rebuild(raw if raw is not None else self._cfg)
             except Exception:  # noqa: BLE001
                 pass
         # UI-креды (hot; при смене — новая сессия авторизации)

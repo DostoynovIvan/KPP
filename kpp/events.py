@@ -40,6 +40,9 @@ class CPCfg:
     exit_without_entry: str = "alarm"  # выезд без въезда: alarm | log
     entry_no_plate: str = "log"     # въезд без номера: log | alarm
     cooldown_s: float = 5.0         # пауза на новые edges после open/close
+    # ФАЗА 7.8: кто открывает шлагбаум (device — modbus-реле [default],
+    # camera_do — DO камеры по io_mapping, both — оба)
+    do_action: str = "device"
 
 
 @dataclass
@@ -61,12 +64,16 @@ class EventEngine:
                  crossings_source: str = "shadow",
                  dwell_overstay_s: float = 480 * 60.0,
                  dwell_policy: str = "last",
-                 on_overstay=None):
+                 on_overstay=None,
+                 on_do=None):
         self.repo = repo
         self.cfgs = cfgs
         self.clock = clock
         self.auto_open = auto_open      # глобальный (v1); v2 — per-cp в CPCfg
         self.on_action = on_action
+        # ФАЗА 7.8: on_do(cp) — открыть DO камеры при open (do_action
+        # camera_do|both). Ставит main (CamService.do_open_for_cp).
+        self.on_do = on_do
         self.actions: list[Action] = []
         # кто пишет KPP_CROSSINGS: shadow | di | both (design §3, hot)
         self.crossings_source = crossings_source
@@ -122,6 +129,12 @@ class EventEngine:
         self._emit(Action("open", cp, relay=cfg.open_relay, on=True,
                           reason=source, actor=source,
                           plate=st["pending_plate"] or ""))
+        # ФАЗА 7.8: whitelist-хит → DO (camera_do|both — DO камеры)
+        if cfg.do_action in ("camera_do", "both") and self.on_do:
+            try:
+                self.on_do(cp)
+            except Exception:  # noqa: BLE001 — DO не роняет open
+                pass
 
     def _close(self, cp: str, source: str, alarm: bool = False,
                now: Optional[float] = None):
@@ -308,6 +321,28 @@ class EventEngine:
             return "exit_without_entry"
 
     # ------------------------------------------------------------------ manual
+    def camera_plate(self, cp: str, plate: str, confidence: float = 0.0,
+                     source: str = "camera_lpr", now: Optional[float] = None) -> str:
+        """ФАЗА 7.8: ANPR с камеры (vendor-плагин, встроенный LPR).
+        source=camera_lpr. Whitelist-хит — open (do_action учитывает
+        camera_do|both); иначе fail-closed (rejected). Дедж 30 c по
+        (plate, cp) держит CamService."""
+        now = self._now(now)
+        st = self._st[cp]
+        if st["state"] == "open":
+            self._log("camera_plate", cp, plate=plate,
+                      detail="шлагбаум уже открыт (camera_lpr) — без действия")
+            return "already_open"
+        car = self.repo.find_car(plate)
+        if car is not None and car.allowed:
+            self._open(cp, now, source=source, plate=plate)
+            self._log("camera_auto_open", cp, plate=plate,
+                      detail=f"ANPR камеры conf={confidence:.2f} car#{car.id}")
+            return "auto_opened"
+        self._log("camera_rejected", cp, plate=plate,
+                  detail="ANPR камеры: номер не в белом списке — НЕ открываем (fail-closed)")
+        return "rejected"
+
     def manual_open(self, cp: str, actor: str, plate: Optional[str] = None,
                     reason: str = "", now: Optional[float] = None) -> str:
         now = self._now(now)
