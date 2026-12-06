@@ -463,3 +463,58 @@ entry), m5_stays (медиана/среднее/макс/occupancy) в анал�
 - Overstay проверяется тиком (2 с) — событие с задержкой ≤2 с (норма
   для порогов в часах).
 - Per-token лимиты и webhook-out — 7.6; vault — отдельная подзадача.
+
+## ФАЗА VAULT — зашифрованное хранилище секретов (06.12.2026)
+
+Design §4 «Креды/секреты» (из плана 7.1d; задача — «vault»).
+
+### Что сделано
+- **kpp/vault.py** (новый): Vault (SQLite secrets.db 0600 рядом с
+  config.json + Fernet). Ключ per-install: .vault.key (44 байта, 0600,
+  автогенерация, вне git/.gitignore + secrets.db* в .gitignore).
+  API: put (пустая строка = не менять)/get (in-process)/delete/
+  list_names. На диске — только шифртекст (grep-тест). Graceful:
+  битый ключ/несовпадение → legacy-режим + warning, сервис не падает.
+  legacy-импорт: import_legacy_creds (rtsp-creds.txt → cam:<id>:user/
+  pass + creds:__default__:*; one-time метка creds:imported; файл НЕ
+  удаляется). creds_from_vault — единая точка чтения (per-cam →
+  default-фолбэк).
+- **Креды камер в vault**: apply_creds (POST /api/creds) — vault-режим
+  пишет в secrets.db (store=vault), legacy (KPP_VAULT=off) —
+  rtsp-creds.txt 1-в-1. creds_view: user видимый, pass — маска +
+  has_password (значение НИКОГДА наружу). Инъекция в RTSPSource —
+  vault → legacy (main._cred_for, тот же формат user:pass в URL).
+- **Флаг KPP_VAULT** (env, дефолт on): off — старый путь 1-в-1
+  (rollback). Импорт при старте: vault пуст + rtsp-creds.txt есть →
+  one-time импорт (строка в логе).
+- **Reveal**: GET /api/creds/reveal?cam=..&field=..&confirm=1 — только
+  с confirm + аудит (secret_reveal: cam/field — без значения).
+- **Manual**: .docs/manual/manual-operator.md — секция vault (ключ/
+  файлы/бэкап/восстановление/перенос/KPP_VAULT=off/таблица «что где»).
+- UI: hint cred-полей обновлён (vault); e2e-конфиг (session-сервер) —
+  KPP_VAULT=off, legacy-тесты фазы 6 проходят без изменений.
+
+### Приёмка
+- test_product --full GREEN: A+B 272 (tests/test_vault.py — 15:
+  perm 0600, roundtrip, шифртекст на диске (grep), Fernet-префикс,
+  wrong-key/broken-key graceful, импорт (idempotent, файл остаётся,
+  default-fallback), env-флаг, инъекция vault-приоритет/legacy-off,
+  webui view/apply/reveal legacy+vault), C e2e 62 (tests/e2e/
+  test_vault.py — 2: UI save → vault (шифртекст), legacy-файл НЕ
+  пишется, config.json без секрета, маска в UI/API, повторный save
+  пустым — не меняется, reveal 400 без confirm / значение+аудит с
+  confirm (без значения), grep-тесты API-ответов; импорт + KPP_VAULT=
+  off build → legacy apply 1-в-1), D lpr 8, E feed 1
+  (tests/report-2026-12-06_190814.txt).
+- node --check OK. Скрин: .docs/shots/settings_v3_cams_vault.png
+  (write-only пароль «••••», логин видимый, URL rtsp://@host).
+
+### Риски/ограничения
+- Key-rotation (design §4.4): rekey-метод НЕ сделан (задача не
+  требовала; при потере ключа — legacy-фолбэк + задавать заново).
+- Импорт берёт rtsp-creds.txt из корня кпп (как live-раскладка);
+  e2e — изолированные tmp-каталоги.
+- Live-перевод на vault — в live-шаге 7.1d (вместе с v3): скопировать
+  config.json + secrets.db + .vault.key, бэкап — пара файлов.
+- Live-сервисы не тронуты; anpr не тронут; секреты live-камер в
+  тесты/коммиты не копировались (e2e — фиктивные).

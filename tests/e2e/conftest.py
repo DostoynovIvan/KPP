@@ -65,6 +65,12 @@ def kpp_server():
     from kpp.main import build
     import uvicorn
 
+    # фАЗА VAULT: e2e-сервер — legacy-режим (KPP_VAULT=off), статус-кво
+    # фазы 6 (rtsp-creds.txt): старые тесты проверяют файл 1-в-1.
+    # vault покрывают unit-тесты + отдельные e2e-прогоны (test_vault.py).
+    import os as _os
+    _os.environ["KPP_VAULT"] = "off"
+
     port = _free_port()
     cfg = dev_config(port)
     # фАЗА 7.1a: dev-сервер e2e — на config v3 (UI работает через v2-view)

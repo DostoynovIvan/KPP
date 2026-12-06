@@ -167,9 +167,13 @@ def build(config: dict, cfg_path: str | None = None,
 
     # --- камеры (dev_cams=true — mock-камеры без сети)
     use_mock = bool(config.get("dev_cams", False))
-    # RTSP-креды per-камера из rtsp-creds.txt (0600, формат фазы 6):
-    # в конфиге — без пароля (rtsp://@host:554/...), инъекция in-process
+    # RTSP-креды per-камера (инъекция in-process; в конфиге — без пароля
+    # rtsp://@host/...). фАЗА VAULT: приоритет vault (secrets.db, Fernet);
+    # vault пуст/выключен (KPP_VAULT=off) — legacy rtsp-creds.txt 1-в-1.
     from .creds import creds_for, read_file as _creds_read
+    from .vault import (Vault as _Vault, creds_from_vault,
+                        import_legacy_creds as _vault_import,
+                        vault_enabled as _vault_on)
     _creds_parsed = _creds_read(os.path.join(os.path.dirname(__file__), "..",
                                              "rtsp-creds.txt"))
     if raw_config.get("schema") == SCHEMA_V3:
@@ -177,10 +181,36 @@ def build(config: dict, cfg_path: str | None = None,
         # (cam1/cam2) — re-key (default-строка без префикса не трогается)
         _rekey = v3_creds_engine_keys(raw_config)
         _creds_parsed = {_rekey.get(k, k): v for k, v in _creds_parsed.items()}
+    _boot_vault = None
+    if _vault_on() and cfg_path:
+        try:
+            _boot_vault = _Vault(
+                os.path.join(os.path.dirname(os.path.abspath(cfg_path)),
+                             "secrets.db"))
+            # one-time импорт legacy (idempotent; файл остаётся fallback)
+            _vault_import(_boot_vault,
+                          os.path.join(os.path.dirname(__file__), "..",
+                                       "rtsp-creds.txt"),
+                          log_line=lambda m:
+                          logging.getLogger("kpp").info(m))
+        except Exception as e:  # noqa: BLE001 — не роняем сервис
+            logging.getLogger("kpp").warning(
+                "vault: недоступен (%s: %s) — legacy-режим",
+                type(e).__name__, str(e)[:80])
+            _boot_vault = None
+
+    def _cred_for(name: str) -> str:
+        # единая точка: vault → legacy-файл (re-keyed) → default-строка
+        if _boot_vault is not None and _boot_vault.available:
+            v = creds_from_vault(_boot_vault, name)
+            if v:
+                return v
+        return creds_for(name, _creds_parsed)
+
     cams = {}
     for name, v in config.get("cameras", {}).items():
         name, url, width, quality = _cam_url_width_quality(
-            name, v, creds_for(name, _creds_parsed))
+            name, v, _cred_for(name))
         if use_mock or not url:
             cams[name] = MockSource(name.upper())
         elif url.lower().startswith(("http://", "https://")):
@@ -229,6 +259,8 @@ def build(config: dict, cfg_path: str | None = None,
                             media_dirs=media_dirs,
                             cfg_path=cfg_path, config=raw_config,
                             raw_config=raw_config))
+    # фАЗА VAULT: UI пишет/читает креды через тот же vault (in-process)
+    app.state.app.vault = _boot_vault
     app.di_poller = dip
     app.state.app.driver = driver_obj
     app.state.app.plugin_status = plugin_status

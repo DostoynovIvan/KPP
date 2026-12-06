@@ -25,6 +25,7 @@ from .config_schema import changed_paths, validate_config
 from .db import Repo
 from .events import CPCfg, EventEngine
 from .plate import normalize_plate
+from .vault import Vault, vault_enabled
 
 MASK = "••••"
 SECRET_PATHS = ("ui.pass", "repo.password")
@@ -132,6 +133,20 @@ class AppState:
                                  "tokens.db"))
             except Exception:  # noqa: BLE001 — токены не роняют сервис
                 self.tokens = None
+        # фАЗА VAULT: secrets.db рядом с config.json (0600, Fernet;
+        # ключ .vault.key 0600, автогенерация). KPP_VAULT=off — legacy.
+        # Vault=None — vault выключён/сломан: creds идут по legacy-пути.
+        self.vault = None
+        if cfg_path and vault_enabled():
+            try:
+                self.vault = Vault(
+                    os.path.join(os.path.dirname(os.path.abspath(cfg_path)),
+                                 "secrets.db"))
+            except Exception as e:  # noqa: BLE001 — не роняем сервис
+                logging.getLogger("kpp").warning(
+                    "vault: недоступен (%s: %s) — legacy-режим",
+                    type(e).__name__, str(e)[:80])
+                self.vault = None
         api0 = (raw_config or config or {}).get("api") or {}
         self.v1_enabled = bool(api0.get("enabled", True)) \
             if isinstance(api0, dict) else True
@@ -271,28 +286,88 @@ class AppState:
                             "rtsp-creds.txt")
 
     def creds_view(self) -> dict:
-        """Креды per-камера (из файла, не из config.json), пароль — MASK."""
+        """Креды per-камера, пароль — MASK (значение НИКОГДА наружу).
+
+        фАЗА VAULT: vault-режим — из secrets.db (user видимый, pass =
+        has_password). Legacy (KPP_VAULT=off / vault=None) — rtsp-creds.txt.
+        """
         from .creds import read_file
+        if self.vault is not None and self.vault.available:
+            out: dict = {}
+            cams = list((self.current_config().get("cameras") or {}).keys())
+            cams = cams or ["entry", "exit"]
+            for cam in cams:
+                u = self.vault.get(f"cam:{cam}:user")
+                pw = self.vault.get(f"cam:{cam}:pass")
+                if u is None and pw is None:
+                    u = self.vault.get("creds:__default__:user") or ""
+                    pw = self.vault.get("creds:__default__:pass") or ""
+                else:
+                    u = u or ""
+                    pw = pw or ""
+                if u or pw:
+                    out[cam] = {"user": u, "pass": MASK if pw else "",
+                                "has_password": bool(pw)}
+            du = self.vault.get("creds:__default__:user") or ""
+            dp = self.vault.get("creds:__default__:pass") or ""
+            if du or dp:
+                out["__default__"] = {"user": du,
+                                      "pass": MASK if dp else "",
+                                      "has_password": bool(dp)}
+            return out
         p = self._creds_path()
         parsed = read_file(p) if p else {}
-        out: dict = {}
+        out = {}
         for k, v in parsed.items():
             user, _, pw = v.partition(":")
             cam = "__default__" if k == "__default__" else k
-            out[cam] = {"user": user, "pass": MASK if pw else ""}
+            out[cam] = {"user": user, "pass": MASK if pw else "",
+                        "has_password": bool(pw)}
         return out
 
     def apply_creds(self, cam: str, user: str, password: str) -> dict:
-        """POST /api/creds: запись rtsp-creds.txt (0600, бэкап, аудит).
+        """POST /api/creds: запись кредов (vault — фАЗА VAULT; иначе
+        rtsp-creds.txt 0600+бэкап — legacy 1-в-1). Аудит — только факт.
 
         password пусто = не менять. Значения НЕ попадают в аудит/ошибки.
-        Возвращает {restart_required, backup}.
         """
         from .creds import creds_for, read_file, write_file
         p = self._creds_path()
         if cam != "__default__":
             cam = self._resolve_cam(cam)   # 7.1b: v2-имя → v3-id
         cam_ids = set((self.current_config().get("cameras") or {}).keys())
+        # ---- vault-режим (design §4: запись в secrets.db, не в файл)
+        if self.vault is not None and self.vault.available:
+            if cam != "__default__" and cam not in cam_ids and \
+                    cam not in ("entry", "exit"):
+                raise HTTPException(400, "creds: cam — id камеры в config")
+            try:
+                if cam == "__default__":
+                    if user:
+                        self.vault.put("creds:__default__:user", user)
+                    if password:
+                        self.vault.put("creds:__default__:pass", password)
+                else:
+                    if user:
+                        self.vault.put(f"cam:{cam}:user", user)
+                    if password:
+                        self.vault.put(f"cam:{cam}:pass", password)
+            except Exception as e:  # noqa: BLE001 — без значения в ошибке
+                raise HTTPException(500,
+                                    "creds: vault-запись (" + type(e).__name__ + ")")
+            try:
+                self.repo.add_event("cfg_change", actor="ui",
+                                    detail=f"sections: creds.{cam} (vault)")
+            except Exception:  # noqa: BLE001
+                pass
+            self.last_save = {"ts": int(time.time()), "actor": "ui",
+                              "paths": [f"creds.{cam}"]}
+            return {"restart_required": [RESTART_KPP_SHADOW], "backup": None,
+                    "store": "vault"}
+        # ---- legacy: rtsp-creds.txt (KPP_VAULT=off / откат)
+        if not p:
+            raise HTTPException(500, "creds: путь не задан (cfg_path)")
+        parsed = read_file(p)
         if password and cam != "__default__" and cam not in cam_ids and \
                 cam not in ("entry", "exit"):
             raise HTTPException(400, "creds: cam — id камеры в config")
@@ -1546,10 +1621,10 @@ function _camCard(name, c){
     '</div></div>'+
     '<div class="fld"><label>Логин камеры (RTSP/ONVIF)</label>'+
     '<input type="text" data-creduser="'+name+'" value="'+_esc(cr.user||'')+'" style="width:170px">'+
-    '<div class="hint">Для подключения к потоку. Хранится только в rtsp-creds.txt (0600).</div></div>'+
+    '<div class="hint">Для подключения к потоку. Хранится в vault (secrets.db, шифр Fernet) — в config.json/URL/логи не попадает.</div></div>'+
     '<div class="fld"><label>Пароль камеры (пусто = не менять)</label>'+
     '<input type="password" data-credpass="'+name+'" placeholder="••••" style="width:170px" autocomplete="new-password">'+
-    '<div class="hint">Write-only: маской, в config.json/URL/логи не попадает. Применяется после перезапуска kpp и shadow.</div></div>'+
+    '<div class="hint">Write-only: маской (пусто = не менять), в config.json/URL/логи не попадает. Применяется после перезапуска kpp и shadow.</div></div>'+
     '<div class="fld"><label>ONVIF (поиск в сети, профили, RTSP-URL, PTZ)</label>'+
     '<button class="st" onclick="anOnvifDiscover(\\''+name+'\\')"" style="margin-right:6px">Найти камеры ONVIF</button>'+
     '<input type="text" id="onvif-ip-'+name+'" placeholder="IP камеры (например 192.0.2.60)" style="width:220px">'+
@@ -1819,10 +1894,10 @@ function _camCardV3(id, c){
     '</div></div>'+
     '<div class="fld"><label>Логин камеры (RTSP/ONVIF)</label>'+
     '<input type="text" data-creduser="'+id+'" value="'+_esc3(cr.user||'')+'" style="width:170px">'+
-    '<div class="hint">Для подключения к потоку. Хранится только в rtsp-creds.txt (0600).</div></div>'+
+    '<div class="hint">Для подключения к потоку. Хранится в vault (secrets.db, шифр Fernet) — в config.json/URL/логи не попадает.</div></div>'+
     '<div class="fld"><label>Пароль камеры (пусто = не менять)</label>'+
     '<input type="password" data-credpass="'+id+'" placeholder="••••" style="width:170px" autocomplete="new-password">'+
-    '<div class="hint">Write-only: маской, в config.json/URL/логи не попадает. Применяется после перезапуска kpp и shadow.</div></div>'+
+    '<div class="hint">Write-only: маской (пусто = не менять), в config.json/URL/логи не попадает. Применяется после перезапуска kpp и shadow.</div></div>'+
     '<div class="fld"><label>ONVIF (поиск в сети, профили, RTSP-URL, PTZ)</label>'+
     '<button class="st" onclick="anOnvifDiscover(\\''+id+'\\')" style="margin-right:6px">Найти камеры ONVIF</button>'+
     '<input type="text" id="onvif-ip-'+id+'" placeholder="IP камеры (например 192.0.2.60)" style="width:220px">'+
@@ -2853,5 +2928,41 @@ def make_app(app: AppState) -> FastAPI:
             raise HTTPException(400, "creds: логин — до 64 символов")
         out = app.apply_creds(req.cam, req.user.strip(), req.password or "")
         return {"ok": True, **out}
+
+    # ------------------------------------------- reveal секрета (фАЗА VAULT)
+    @api.get("/api/creds/reveal", dependencies=[Depends(_check_auth)])
+    def creds_reveal(cam: str = "", field: str = "pass", confirm: int = 0):
+        """Явный экспорт секрета для админа: ТОЛЬКО с confirm=1 + аудит.
+
+        Логируют факт (cam/field) — НЕ значение; значение — только в
+        этом HTTP-ответе (в локальном UI-окне, не в URL: GET-параметры
+        cam/field/confirm не содержат секрет). Только vault-режим.
+        """
+        if field not in ("user", "pass"):
+            raise HTTPException(400, "reveal: field — user | pass")
+        if not confirm:
+            raise HTTPException(400, "reveal: требуется confirm=1 (явное)")
+        if app.vault is None or not app.vault.available:
+            raise HTTPException(400,
+                                "reveal: недоступен (vault выключен/не создан)")
+        import re as _re
+        if not _re.match(r"^[A-Za-z0-9_-]+$", cam or ""):
+            raise HTTPException(400, "reveal: cam — имя (entry|exit|cam1…)")
+        if cam != "__default__":
+            cam = app._resolve_cam(cam)
+        name = ("creds:__default__:" + field) if cam == "__default__" \
+            else f"cam:{cam}:{field}"
+        val = app.vault.get(name)
+        if val is None:
+            # fallback на default-строку (как creds_from_vault)
+            val = app.vault.get("creds:__default__:" + field)
+        if val is None:
+            raise HTTPException(404, "reveal: секрет не найден")
+        try:
+            app.repo.add_event("secret_reveal", actor="ui",
+                               detail=f"cam={cam} field={field} (confirm=1)")
+        except Exception:  # noqa: BLE001
+            pass
+        return {"cam": cam, "field": field, "value": val}
 
     return api
