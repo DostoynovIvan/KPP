@@ -50,6 +50,22 @@ def _load_config() -> dict:
         return {}
 
 
+def _cfg_mtime():
+    try:
+        return os.stat(CONFIG_PATH).st_mtime
+    except OSError:
+        return None
+
+
+def _decimate() -> int:
+    """anpr.feed.decimate (config v2): 1 кадр из N. Дефолт 2 (как до v2)."""
+    try:
+        d = int(_load_config().get("anpr", {}).get("feed", {}).get("decimate", 2))
+        return max(1, min(10, d))
+    except Exception:
+        return 2
+
+
 def mjpeg_frames(name: str, url: str, q: asyncio.Queue,
                  loop: asyncio.AbstractEventLoop):
     """Блокирующий читатель MJPEG (в потоке): вырезает JPEG-кадры.
@@ -62,6 +78,8 @@ def mjpeg_frames(name: str, url: str, q: asyncio.Queue,
     from kpp.osd_mask import apply_mask_to_jpeg, mask_cfg_from_config
     cfg = _load_config()
     mask = mask_cfg_from_config(cfg, camera=name)
+    cfg_stat = _cfg_mtime()
+    last_mask_check = time.time()
     u = urlparse(url)
     try:
         c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
@@ -86,6 +104,15 @@ def mjpeg_frames(name: str, url: str, q: asyncio.Queue,
                     break
                 frame = buf[i:j + 2]
                 buf = buf[j + 2:]
+                # config v2 hot: маски перечитываются при смене mtime (~10 c)
+                if time.time() - last_mask_check > 10:
+                    last_mask_check = time.time()
+                    st = _cfg_mtime()
+                    if st != cfg_stat:
+                        cfg_stat = st
+                        mask = mask_cfg_from_config(_load_config(), camera=name)
+                        print(f"[feed] {name}: osd_mask перечитан из config",
+                              flush=True)
                 if mask.get("enabled", True):
                     try:
                         frame = apply_mask_to_jpeg(frame, mask)
@@ -129,6 +156,9 @@ async def feed_cam(name: str, url: str):
 
                 async def sender():
                     sent = 0
+                    dec = _decimate()
+                    cfg_stat = _cfg_mtime()
+                    last_dec_check = time.time()
                     while True:
                         try:
                             frame = await asyncio.wait_for(q.get(), timeout=30)
@@ -136,8 +166,15 @@ async def feed_cam(name: str, url: str):
                             return  # MJPEG-читатель умер — reconnect
                         if frame is None:
                             return
+                        if time.time() - last_dec_check > 10:
+                            last_dec_check = time.time()
+                            st = _cfg_mtime()
+                            if st != cfg_stat:
+                                cfg_stat = st
+                                dec = _decimate()
+                                print(f"[feed] {name}: decimate={dec}", flush=True)
                         sent += 1
-                        if sent % 2:   # decimate 1/2: ~6 fps, их трекеру хватает
+                        if sent % dec:   # 1 кадр из N: трекеру anpr хватает
                             continue
                         await ws.send(frame)
                         if sent % 600 == 0:

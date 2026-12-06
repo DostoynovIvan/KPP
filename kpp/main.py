@@ -21,7 +21,36 @@ def load_cfg(path: str) -> dict:
         return json.load(f)
 
 
-def build(config: dict):
+def _cam_url_width_quality(name: str, v, rtsp_creds: str,
+                           default_width: int = 1280, default_quality: int = 82):
+    """config v1 (строка URL) / v2 (объект {url, source, snap_width, quality})."""
+    if isinstance(v, dict):
+        url = v.get("url", "")
+        width = int(v.get("snap_width", default_width))
+        quality = int(v.get("quality", default_quality))
+    else:
+        url, width, quality = str(v), default_width, default_quality
+    if rtsp_creds and "://" in url:
+        scheme, _, rest = url.partition("://")
+        if rest.startswith("@"):
+            url = scheme + "://" + rtsp_creds + rest
+    return name, url, width, quality
+
+
+def _build_cfgs(config: dict, auto_open_global: bool):
+    from .events import CPCfg
+    cfgs = {}
+    for name, c in config["checkpoints"].items():
+        cfgs[name] = CPCfg(
+            name=name, kind=c["kind"], open_relay=c["open_relay"],
+            close_relay=c["close_relay"], di_before=c["di_before"],
+            di_after=c["di_after"], max_open_s=c.get("max_open_s", 120.0),
+            dedupe_s=c.get("dedupe_s", 2.0), capture_ttl_s=c.get("capture_ttl_s", 30.0),
+            auto_open=bool(c.get("auto_open", auto_open_global)))
+    return cfgs
+
+
+def build(config: dict, cfg_path: str | None = None):
     from .cameras import HTTPSource, MockSource, RTSPSource
     from .db import FirebirdRepo, InMemoryRepo
     from .events import CPCfg, EventEngine
@@ -48,13 +77,7 @@ def build(config: dict):
                             allowed=car.get("allowed", True))
 
     # --- движок
-    cfgs = {}
-    for name, c in config["checkpoints"].items():
-        cfgs[name] = CPCfg(
-            name=name, kind=c["kind"], open_relay=c["open_relay"],
-            close_relay=c["close_relay"], di_before=c["di_before"],
-            di_after=c["di_after"], max_open_s=c.get("max_open_s", 120.0),
-            dedupe_s=c.get("dedupe_s", 2.0), capture_ttl_s=c.get("capture_ttl_s", 30.0))
+    cfgs = _build_cfgs(config, auto_open_global=config.get("auto_open", False))
 
     dry_run = config.get("dry_run", True)
     auto_open = config.get("auto_open", False)
@@ -95,17 +118,15 @@ def build(config: dict):
     except OSError:
         pass
     cams = {}
-    for name, url in config.get("cameras", {}).items():
-        if rtsp_creds and "://" in url:
-            scheme, _, rest = url.partition("://")
-            if rest.startswith("@"):
-                url = scheme + "://" + rtsp_creds + rest
+    for name, v in config.get("cameras", {}).items():
+        name, url, width, quality = _cam_url_width_quality(
+            name, v, rtsp_creds)
         if use_mock or not url:
             cams[name] = MockSource(name.upper())
-        elif url.startswith("http"):
+        elif url.lower().startswith(("http://", "https://")):
             cams[name] = HTTPSource(url)
         else:
-            cams[name] = RTSPSource(url, width=1280, quality=82)
+            cams[name] = RTSPSource(url, width=width, quality=quality)
 
     # --- распознаватель (фаза 1: mock; DI пока не подключены)
     recognizer = MockRecognizer()
@@ -143,7 +164,8 @@ def build(config: dict):
                             dry_run=dry_run,
                             di_device=di_device,
                             di_count=mb.get("di_count", 4),
-                            media_dirs=media_dirs))
+                            media_dirs=media_dirs,
+                            cfg_path=cfg_path, config=config))
     return app, ui, recognizer, repo
 
 
@@ -191,7 +213,14 @@ def main():
         print(f"[kpp] config не найден — dev-режим (example config): {cfg_path}")
     config = load_cfg(cfg_path)
     ui_cfg = config.get("ui", {})
-    app, _ui, _rec, _repo = build(config)
+    app, _ui, _rec, _repo = build(config, cfg_path=cfg_path)
+    state = app.state.app   # AppState
+    # hot-reload: watch (10 c) -> validate -> engine.reload_cfgs + UI-креды
+    from .config_reload import ConfigWatcher
+    watcher = ConfigWatcher(cfg_path, state.on_config_reload, repo=_repo,
+                            log=lambda *a, **k: logging.getLogger("kpp.cfg").info(*a, **k))
+    state.watcher = watcher
+    watcher.start()
     import uvicorn
     uvicorn.run(app, host=ui_cfg.get("host", "0.0.0.0"),
                 port=ui_cfg.get("port", 8780), log_level="info")

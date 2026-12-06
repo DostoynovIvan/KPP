@@ -227,6 +227,21 @@ class ShadowMonitor:
                 ses["last_ts"] = now
             self.log(f"shadow: motion {name} plate={plate} conf={conf}")
 
+    # ------------------------------------------------------------------ hot reload
+    def reload_cfg(self, sh: dict):
+        """Hot-обновление порогов (config v2, design §2). Читается на каждом
+        цикле, поэтому замена атрибута атомарна для логики. modbus.* — не
+        сюда (ModbusDevice живёт с __init__ — рестарт kpp-shadow)."""
+        if not isinstance(sh, dict):
+            return
+        self.poll_s = float(sh.get("poll_s", self.poll_s))
+        self.motion_check_s = float(sh.get("motion_check_s", self.motion_check_s))
+        self.motion_thresh = float(sh.get("motion_thresh", self.motion_thresh))
+        self.lpr_dedup_s = float(sh.get("lpr_dedup_s", self.lpr_dedup_s))
+        self.max_snaps_day = int(sh.get("max_snaps_day", self.max_snaps_day))
+        self.lpr_scale = float(sh.get("lpr_scale", self.lpr_scale))
+        self.car_session_gap_s = float(sh.get("car_session_gap_s", self.car_session_gap_s))
+
     # ------------------------------------------------------------------ run
     def run(self):
         self.log("shadow: start (read-only, own LPR)")

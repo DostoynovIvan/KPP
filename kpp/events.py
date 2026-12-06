@@ -32,6 +32,7 @@ class CPCfg:
     max_open_s: float = 120.0
     dedupe_s: float = 2.0
     capture_ttl_s: float = 30.0
+    auto_open: bool = False    # config v2: per-checkpoint (design §2)
 
 
 @dataclass
@@ -53,7 +54,7 @@ class EventEngine:
         self.repo = repo
         self.cfgs = cfgs
         self.clock = clock
-        self.auto_open = auto_open
+        self.auto_open = auto_open      # глобальный (v1); v2 — per-cp в CPCfg
         self.on_action = on_action
         self.actions: list[Action] = []
         self._st = {
@@ -187,7 +188,7 @@ class EventEngine:
             return "no_plate"
         st["last_captured"] = res
         st["last_plate_ts"] = now
-        if not self.auto_open:
+        if not (self.auto_open or cfg.auto_open):
             # ручной режим: номер записан для UI, решение за оператором
             self._log("captured", cp, plate=res.plate,
                       detail=f"{res.country} conf={res.confidence:.2f} (ручной режим)")
@@ -267,6 +268,33 @@ class EventEngine:
                 fired.append("capture_timeout")
         return fired
 
+    # ------------------------------------------------------------------ hot reload
+    def reload_cfgs(self, new_cfgs: dict[str, CPCfg],
+                    auto_open: Optional[bool] = None):
+        """Атомарная замена CPCfg-ов (config v2 hot-apply, design §2).
+
+        Состояние чекпоинтов (_st) сохраняется: у новых cp — init, у
+        удалённых — состояние выбрасывается. Методы движка читают cfg из
+        self.cfgs на каждом вызове, поэтому замена прозрачна.
+        """
+        for name, st in list(self._st.items()):
+            if name not in new_cfgs:
+                if st["state"] != "idle":
+                    self._log("cfg_reload_dropped", name, detail="cp удалён из config, не idle")
+                del self._st[name]
+        for name in new_cfgs:
+            if name not in self._st:
+                self._st[name] = {
+                    "state": "idle", "last_before_ts": 0.0, "last_after_ts": 0.0,
+                    "open_ts": 0.0, "capture_ts": 0.0, "pending_plate": None,
+                    "actor": None, "last_captured": None, "last_plate_ts": 0.0,
+                }
+        # in-place замена: DIPoller и другие держат ссылку на dict
+        self.cfgs.clear()
+        self.cfgs.update(new_cfgs)
+        if auto_open is not None:
+            self.auto_open = auto_open
+
     # ------------------------------------------------------------------ status
     def status(self, now: Optional[float] = None) -> dict:
         now = self._now(now)
@@ -288,6 +316,6 @@ class EventEngine:
                      "rect": list(cap.rect) if cap.rect else None,
                      "ts": cap.ts}
                     if cap else None),
-                "auto_open": self.auto_open,
+                "auto_open": self.auto_open or cfg.auto_open,
             }
         return out

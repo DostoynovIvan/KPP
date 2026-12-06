@@ -66,6 +66,16 @@ def main():
                         mb.get("unit", 3), cams, log_dir, repo=repo,
                         poll_s=sh.get("poll_s", 1.0),
                         max_snaps_day=sh.get("max_snaps_day", 800))
+
+    # hot-reload shadow.* (config v2, design §2): mtime 10 c -> validate -> reload
+    logging.getLogger("kpp.shadow").info("shadow: hot-reload включён")
+    from kpp.config_reload import ConfigWatcher
+    watch = ConfigWatcher(
+        cfg_path,
+        lambda c: mon.reload_cfg(c.get("shadow", {})),
+        repo=repo,
+        log=lambda *a: logging.getLogger("kpp.shadow").info(*a))
+    watch.start()
     mon.run()
 
 

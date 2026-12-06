@@ -29,21 +29,32 @@ def _free_port() -> int:
 
 def dev_config(port: int) -> dict:
     return {
+        "schema": 2,
         "dry_run": True,
         "dev_cams": True,
         "dev_cars": [{"plate": "A123BB196", "driver": "Тест Т.Т.",
                       "allowed": True}],
-        "modbus": {"enabled": False},
+        "modbus": {"enabled": False, "host": "127.0.0.1", "port": 502,
+                   "unit": 1, "poll_s": 1.0, "pulse_ms": 1000, "di_count": 4},
         "checkpoints": {
             "entry": {"kind": "entry", "open_relay": 1, "close_relay": 0,
                       "di_before": 0, "di_after": 1, "max_open_s": 120,
-                      "dedupe_s": 2, "capture_ttl_s": 30},
+                      "dedupe_s": 2, "capture_ttl_s": 30, "auto_open": False},
             "exit": {"kind": "exit", "open_relay": 2, "close_relay": 3,
                      "di_before": 2, "di_after": 3, "max_open_s": 120,
-                     "dedupe_s": 2, "capture_ttl_s": 30},
+                     "dedupe_s": 2, "capture_ttl_s": 30, "auto_open": False},
         },
         "cameras": {},
         "ui": {"host": "127.0.0.1", "port": port, "user": USER, "pass": PASS},
+        "anpr": {"formats": "ru", "detector_conf_threshold": 0.4,
+                 "feed": {"ws_url": "ws://127.0.0.1:8310/ws/stream",
+                          "view_url": "http://127.0.0.1:8320",
+                          "decimate": 2}},
+        "shadow": {"poll_s": 1.0, "motion_check_s": 5.0,
+                   "motion_thresh": 0.012, "lpr_dedup_s": 300.0,
+                   "car_session_gap_s": 60.0, "max_snaps_day": 300,
+                   "snap_width": 1280, "lpr_scale": 1.0,
+                   "crossings_source": "shadow"},
     }
 
 

@@ -7,7 +7,12 @@
 from __future__ import annotations
 
 import base64
+import json
+import os
+import subprocess
+import threading
 import time
+import uuid
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -15,9 +20,44 @@ from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from .cameras import FrameSource
+from .config_schema import changed_paths, validate_config
 from .db import Repo
-from .events import EventEngine
+from .events import CPCfg, EventEngine
 from .plate import normalize_plate
+
+MASK = "••••"
+SECRET_PATHS = ("ui.pass", "repo.password")
+# рестарт-маркировка (design §2): что применять hot, а что — после рестарта
+RESTART_ANPR_WEB = "anpr-web.service (заказчик: .env + рестарт)"
+RESTART_ANPR_FEED = "anpr-feed.service (сервис)"
+RESTART_KPP = "kpp.service"
+RESTART_KPP_SHADOW = "kpp.service + kpp-shadow.service"
+HOT_CP_KEYS = {"dedupe_s", "capture_ttl_s", "max_open_s", "auto_open"}
+
+
+def classify_restart(old: dict, new: dict) -> list[str]:
+    """Изменённые ключи -> список нужных рестартов (hot-ключи отфильтрованы)."""
+    units: list[str] = []
+    for path in changed_paths(old, new):
+        parts = path.split(".")
+        if path == "anpr.feed.decimate":
+            continue  # hot (feed перечитывает)
+        if parts[0] == "cameras" and len(parts) >= 3 and parts[1] == "osd_mask":
+            continue  # hot
+        if parts[0] == "checkpoints" and len(parts) >= 3 and parts[2] in HOT_CP_KEYS:
+            continue  # hot (engine.reload_cfgs)
+        if parts[0] == "shadow":
+            continue  # hot (kpp-shadow перечитывает config)
+        if parts[0] == "anpr":
+            u = (RESTART_ANPR_WEB if len(parts) > 1 and parts[1] in
+                 ("formats", "detector_conf_threshold") else RESTART_ANPR_FEED)
+        elif parts[0] in ("modbus", "repo"):
+            u = RESTART_KPP_SHADOW
+        else:
+            u = RESTART_KPP
+        if u not in units:
+            units.append(u)
+    return units
 
 
 class AppState:
@@ -25,7 +65,8 @@ class AppState:
                  cams: dict[str, FrameSource],
                  user: str, password: str, dry_run: bool,
                  di_device=None, di_count: int = 4,
-                 media_dirs: Optional[list[str]] = None):
+                 media_dirs: Optional[list[str]] = None,
+                 cfg_path: Optional[str] = None, config: Optional[dict] = None):
         self.engine = engine
         self.repo = repo
         self.cams = cams
@@ -35,6 +76,173 @@ class AppState:
         self.di_device = di_device      # ModbusDevice | None (read-only FC2)
         self.di_count = di_count
         self.media_dirs = media_dirs or []   # каталоги снапов/кропов
+        # --- config v2 (фаза 3)
+        self.cfg_path = cfg_path
+        self._cfg = json.loads(json.dumps(config or {}))
+        self._cfg_lock = threading.Lock()
+        self.watcher = None            # ConfigWatcher (ставит main.py)
+        self.restart_token = uuid.uuid4().hex
+        self.last_save = None          # {ts, actor, paths}
+
+    # ------------------------------------------------------------- config API
+    def current_config(self) -> dict:
+        with self._cfg_lock:
+            return json.loads(json.dumps(self._cfg))
+
+    def _set_cfg(self, cfg: dict):
+        with self._cfg_lock:
+            self._cfg = json.loads(json.dumps(cfg))
+
+    def on_config_reload(self, cfg: dict):
+        """Hot-apply (из ConfigWatcher и из POST /api/config).
+
+        Применяет только hot-секции; restart-значимые — в статус/UI.
+        Точка атомарной замены: engine.reload_cfgs (состояние cp сохраняется).
+        """
+        ui = cfg.get("ui", {})
+        mb = cfg.get("modbus", {})
+        auto_global = cfg.get("auto_open", self.engine.auto_open)
+        new_cfgs = {}
+        for name, c in cfg.get("checkpoints", {}).items():
+            new_cfgs[name] = CPCfg(
+                name=name, kind=c["kind"], open_relay=c["open_relay"],
+                close_relay=c["close_relay"], di_before=c["di_before"],
+                di_after=c["di_after"], max_open_s=c.get("max_open_s", 120.0),
+                dedupe_s=c.get("dedupe_s", 2.0),
+                capture_ttl_s=c.get("capture_ttl_s", 30.0),
+                auto_open=bool(c.get("auto_open", auto_global)))
+        if new_cfgs:
+            self.engine.reload_cfgs(new_cfgs,
+                                    auto_open=auto_global if "auto_open" in cfg
+                                    else None)
+        # UI-креды (hot; при смене — новая сессия авторизации)
+        if isinstance(ui, dict):
+            if ui.get("user"):
+                self.user = ui["user"]
+            if ui.get("pass"):
+                self.password = ui["pass"]
+            if "port" in ui:
+                pass  # ui.port — restart (uvicorn) — только маркировка
+        if isinstance(mb, dict) and "di_count" in mb:
+            self.di_count = int(mb["di_count"])
+        self._set_cfg(cfg)
+        self.repo.add_event("cfg_reload", actor="watch",
+                            detail="hot-секции применены (engine/ui)")
+
+    def config_view(self) -> dict:
+        """GET /api/config: маски на секретах, ничего лишнего."""
+        cfg = self.current_config()
+        out = json.loads(json.dumps(cfg))
+        for path in SECRET_PATHS:
+            sec = out
+            parts = path.split(".")
+            try:
+                for p in parts[:-1]:
+                    sec = sec[p]
+                if sec.get(parts[-1]):
+                    sec[parts[-1]] = MASK
+            except (KeyError, TypeError):
+                pass
+        st = None
+        if self.cfg_path and os.path.exists(self.cfg_path):
+            st = os.stat(self.cfg_path)
+        return {
+            "config": out,
+            "schema": cfg.get("schema"),
+            "mtime": st.st_mtime if st else None,
+            "restart_token": self.restart_token,
+            "watch": self.watcher.status() if self.watcher else None,
+            "last_save": self.last_save,
+        }
+
+    def apply_config(self, body: dict) -> tuple[bool, list[str], dict]:
+        """POST /api/config: validate -> 400 (диск не меняется) | запись+
+        аудит+hot-apply. Секреты: пустое/"••••" = не менять."""
+        if not isinstance(body, dict):
+            return False, ["config: объект"], {}
+        current = self.current_config()
+        # восстановление секретов (write-only)
+        for path in SECRET_PATHS:
+            parts = path.split(".")
+            b_sec, c_sec = body, current
+            for p in parts[:-1]:
+                b_sec = b_sec.get(p) if isinstance(b_sec, dict) else None
+                c_sec = c_sec.get(p) if isinstance(c_sec, dict) else None
+                if not isinstance(b_sec, dict):
+                    break
+            else:
+                v = b_sec.get(parts[-1]) if isinstance(b_sec, dict) else None
+                if isinstance(v, str) and (v == "" or v == MASK):
+                    old_v = c_sec.get(parts[-1]) if isinstance(c_sec, dict) else None
+                    if old_v:
+                        b_sec[parts[-1]] = old_v
+        ok, errors = validate_config(body)
+        if not ok:
+            return False, errors, {}   # диск НЕ изменялся
+        if not self.cfg_path:
+            return False, ["config: путь не задан (cfg_path)"], {}
+        old_disk = self.current_config()
+        ts = int(time.time())
+        bak = f"{self.cfg_path}.bak-{ts}"
+        try:
+            if os.path.exists(self.cfg_path):
+                import shutil
+                shutil.copy2(self.cfg_path, bak)
+            mode = os.stat(self.cfg_path).st_mode if os.path.exists(self.cfg_path) else 0o600
+            tmp = f"{self.cfg_path}.tmp-{ts}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(body, f, ensure_ascii=False, indent=1)
+                f.write("\n")
+            os.chmod(tmp, mode & 0o777 or 0o600)
+            os.replace(tmp, self.cfg_path)
+        except OSError as e:
+            return False, [f"config: запись: {type(e).__name__}"], {}
+        paths = changed_paths(old_disk, body)
+        try:
+            # ТОЛЬКО имена путей — значений в аудите нет
+            self.repo.add_event("cfg_change", actor="ui",
+                                detail=("sections: " + ", ".join(paths[:20]))
+                                if paths else "no changes")
+        except Exception:  # noqa: BLE001
+            pass
+        self.last_save = {"ts": ts, "actor": "ui", "paths": paths[:20]}
+        restart_required = classify_restart(old_disk, body)
+        self.on_config_reload(body)   # hot-секции (ошибка не критична — в статусе)
+        return True, [], {"restart_required": restart_required, "backup": bak}
+
+    def config_status(self) -> dict:
+        cfg = self.current_config()
+        st = None
+        if self.cfg_path and os.path.exists(self.cfg_path):
+            st = os.stat(self.cfg_path)
+        return {
+            "schema": cfg.get("schema"),
+            "mtime": st.st_mtime if st else None,
+            "restart_token": self.restart_token,
+            "watch": self.watcher.status() if self.watcher else None,
+            "last_save": self.last_save,
+        }
+
+    ALLOWED_RESTART_UNITS = ("kpp.service", "kpp-shadow.service")
+
+    def do_restart(self, units: list[str]) -> tuple[bool, str, list[str]]:
+        """Рестарт ТОЛЬКО kpp/kpp-shadow (anpr-web/anpr-feed — hands-off)."""
+        sel = [u for u in units if u in self.ALLOWED_RESTART_UNITS]
+        if not sel:
+            return False, "нет разрешённых к рестарту сервисов", []
+        try:
+            # detached: процесс kpp может перезапустить сам себя
+            subprocess.Popen(["systemctl", "--user", "restart", *sel],
+                             start_new_session=True,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError as e:
+            return False, f"systemctl: {type(e).__name__}", []
+        try:
+            self.repo.add_event("cfg_restart", actor="ui", detail="units: " + ", ".join(sel))
+        except Exception:  # noqa: BLE001
+            pass
+        return True, "ok", sel
 
 
 DI_LABELS = {
@@ -135,6 +343,7 @@ HTML = """<!doctype html>
  <div class="tab" onclick="showTab(1)">База</div>
  <div class="tab" onclick="showTab(2)">Проезды</div>
  <div class="tab" onclick="showTab(3)">DI</div>
+ <div class="tab" onclick="showTab(4)">Настройки</div>
 </div>
 
 <div id="tab0">
@@ -235,11 +444,93 @@ HTML = """<!doctype html>
 </div>
 </div>
 
+<div id="tab4" class="hidden">
+<div id="cfg-banner" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:8px;background:#3d2c14;color:#ffce7a"></div>
+<div class="card">
+ <div class="btns" style="margin-top:0">
+   <button class="open" onclick="saveCfg()">Сохранить</button>
+   <button class="st" onclick="restartCfg()">Перезапустить сервисы</button>
+   <span id="cfg-msg" style="color:#8fa1b8;font-size:13px;white-space:pre-line"></span>
+ </div>
+</div>
+<div class="grid" style="margin-top:14px">
+ <div class="card">
+  <h3 style="margin:0 0 8px">Камеры</h3>
+  <div id="cfg-cams"></div>
+ </div>
+ <div class="card">
+  <h3 style="margin:0 0 8px">Modbus (контроллер .58)</h3>
+  <div class="btns" style="margin-top:0">
+   <label><input type="checkbox" data-path="modbus.enabled"> enabled</label>
+   <span>host</span><input type="text" data-path="modbus.host" style="width:130px">
+   <span>port</span><input type="number" data-path="modbus.port" style="width:70px">
+   <span>unit</span><input type="number" data-path="modbus.unit" style="width:60px">
+   <span>poll_s</span><input type="number" step="0.1" data-path="modbus.poll_s" style="width:70px">
+   <span>pulse_ms</span><input type="number" data-path="modbus.pulse_ms" style="width:80px">
+   <span>di_count</span><input type="number" data-path="modbus.di_count" style="width:60px" title="1..4 (DI4–5 — hands-off)">
+  </div>
+ </div>
+ <div class="card">
+  <h3 style="margin:0 0 4px">Логика проезда (чепки/DI-маппинг)</h3>
+  <div style="font-size:12px;color:#8fa1b8;margin-bottom:6px">R/DI только 0–3 (R4–5, DI4–5 — hands-off, валидатор блокирует)</div>
+  <table id="cfg-di-table"></table>
+ </div>
+ <div class="card">
+  <h3 style="margin:0 0 8px">ANPR (anpr-pipeline)</h3>
+  <div id="cfg-formats" style="margin-bottom:6px"></div>
+  <div style="font-size:12px;color:#8fa1b8;margin-bottom:8px">Активация форматов — в .env (ANPR_PLATE_FORMATS) + рестарт anpr-web.service: решение заказчика. Здесь — запись в config (справка меню).</div>
+  <div class="btns" style="margin-top:0">
+   <span>det threshold</span><input type="number" step="0.05" data-path="anpr.detector_conf_threshold" style="width:80px">
+   <span>decimate (1 из N)</span><input type="number" data-path="anpr.feed.decimate" style="width:60px">
+  </div>
+  <div class="btns">
+   <input type="text" data-path="anpr.feed.ws_url" style="flex:1" title="ws_url">
+   <input type="text" data-path="anpr.feed.view_url" style="flex:1" title="view_url">
+  </div>
+ </div>
+ <div class="card">
+  <h3 style="margin:0 0 8px">Тень / движение (kpp-shadow)</h3>
+  <div class="btns" style="margin-top:0">
+   <span>motion_thresh</span><input type="number" step="0.001" data-path="shadow.motion_thresh" style="width:90px">
+   <span>motion_check_s</span><input type="number" data-path="shadow.motion_check_s" style="width:80px">
+   <span>car_session_gap_s</span><input type="number" data-path="shadow.car_session_gap_s" style="width:90px">
+   <span>lpr_dedup_s</span><input type="number" data-path="shadow.lpr_dedup_s" style="width:90px">
+  </div>
+  <div class="btns">
+   <span>poll_s</span><input type="number" step="0.1" data-path="shadow.poll_s" style="width:70px">
+   <span>max_snaps_day</span><input type="number" data-path="shadow.max_snaps_day" style="width:80px">
+   <span>snap_width</span><input type="number" data-path="shadow.snap_width" style="width:80px">
+   <span>lpr_scale</span><input type="number" step="0.1" data-path="shadow.lpr_scale" style="width:70px">
+  </div>
+ </div>
+ <div class="card">
+  <h3 style="margin:0 0 8px">Безопасность / сервисы</h3>
+  <div class="btns" style="margin-top:0">
+   <label><input type="checkbox" data-path="dry_run"> dry_run (без живых реле)</label>
+   <label><input type="checkbox" data-path="dev_cams"> dev_cams (mock-камеры)</label>
+  </div>
+  <div class="btns">
+   <span>UI-пользователь</span><input type="text" data-path="ui.user" style="width:100px">
+   <span>UI-пароль (write-only, пусто = не менять)</span><input type="password" data-path="ui.pass" placeholder="••••" style="width:150px">
+  </div>
+  <div class="btns">
+   <span>repo (Firebird)</span>
+   <input type="text" data-path="repo.host" style="width:120px">
+   <input type="number" data-path="repo.port" style="width:70px">
+   <input type="text" data-path="repo.database" style="width:220px" title="database">
+   <input type="text" data-path="repo.user" style="width:90px">
+   <input type="password" data-path="repo.password" placeholder="••••" style="width:120px">
+  </div>
+ </div>
+</div>
+</div>
+
 <script>
 function showTab(n){
   document.querySelectorAll('.tabs .tab').forEach((t,i)=>t.classList.toggle('on', i===n));
-  for(let i=0;i<4;i++) document.getElementById('tab'+i).classList.toggle('hidden', i!==n);
+  for(let i=0;i<5;i++) document.getElementById('tab'+i).classList.toggle('hidden', i!==n);
   if(n===3) loadDi();
+  if(n===4) loadCfg();
 }
 async function act(cp, kind){
   const r = await fetch('/api/'+cp+'/'+kind, {method:'POST', headers:{'Content-Type':'application/json'},
@@ -416,9 +707,153 @@ async function loadDi(){
     }
   } catch(e){ console.error(e); }
 }
+// ------------------------------------------------------------ настройки (v2)
+const FMTS = ["ru","kz","by","de","fr","it","es","be","pt","tr"];
+let _cfg = null, _cfgToken = null;
+function setPath(o, path, v){ const p = path.split('.'); let s = o;
+  for(let i=0;i<p.length-1;i++){ if(typeof s[p[i]]!=='object' || s[p[i]]===null) s[p[i]] = {};
+    s = s[p[i]]; } s[p[p.length-1]] = v; }
+function getPath(o, path){ return path.split('.').reduce((s,p)=> (s||{})[p], o); }
+function val(el){ if(el.type==='checkbox') return el.checked;
+  if(el.type==='number') return el.value==='' ? null : Number(el.value);
+  return el.value.trim(); }
+function updateOsdPrev(name){
+  const box = document.querySelector('.osd-prev[data-cam="'+name+'"]'); if(!box) return;
+  const g = p => { const el = box.querySelector('[data-path="cameras.'+name+'.'+p+'"]');
+    return el ? (Number(el.value)||0) : 0; };
+  const tlw=g('osd_mask.tl_w'), tlh=g('osd_mask.tl_h'), brx=g('osd_mask.br_x'), bry=g('osd_mask.br_y');
+  const enEl = box.querySelector('[data-path="cameras.'+name+'.osd_mask.enabled"]');
+  const en = enEl ? enEl.checked : true;
+  const tl = box.querySelector('.osd-tl'), br = box.querySelector('.osd-br');
+  tl.style.display = en ? 'block':'none'; br.style.display = en ? 'block':'none';
+  tl.style.width=(tlw*100)+'%'; tl.style.height=(tlh*100)+'%';
+  br.style.left=(brx*100)+'%'; br.style.width=((1-brx)*100)+'%';
+  br.style.top=(bry*100)+'%'; br.style.height=((1-bry)*100)+'%';
+}
+function renderCfg(cfg){
+  _cfg = cfg;
+  const cw = document.getElementById('cfg-cams'); cw.innerHTML='';
+  for(const [name, c] of Object.entries(cfg.cameras||{})){
+    const d = document.createElement('div'); d.style.marginBottom='12px';
+    d.innerHTML = '<b>'+name+'</b> <span class="tag">'+(c.source||'rtsp')+'</span>'+
+      '<div class="btns" style="margin-top:6px">'+
+      '<input type="text" data-path="cameras.'+name+'.url" style="flex:1;min-width:220px" value="'+esc(c.url||'')+'" title="URL (rtsp без пароля: rtsp://@host/...)" >'+
+      '<select data-path="cameras.'+name+'.source"><option value="rtsp">rtsp</option><option value="http">http</option></select>'+
+      '<input type="number" data-path="cameras.'+name+'.snap_width" style="width:80px" value="'+(c.snap_width||1280)+'" title="ширина, px">'+
+      '<input type="number" data-path="cameras.'+name+'.quality" style="width:60px" value="'+(c.quality||80)+'" title="JPEG-качество">'+
+      '</div>'+
+      '<div style="font-size:12px;color:#8fa1b8;margin-top:6px">OSD-маска: '+
+      '<label><input type="checkbox" data-path="cameras.'+name+'.osd_mask.enabled"> вкл</label> '+
+      'tl_w <input type="number" step="0.005" data-path="cameras.'+name+'.osd_mask.tl_w" style="width:62px"> '+
+      'tl_h <input type="number" step="0.005" data-path="cameras.'+name+'.osd_mask.tl_h" style="width:62px"> '+
+      'br_x <input type="number" step="0.005" data-path="cameras.'+name+'.osd_mask.br_x" style="width:62px"> '+
+      'br_y <input type="number" step="0.005" data-path="cameras.'+name+'.osd_mask.br_y" style="width:62px">'+
+      '</div>'+
+      '<div class="osd-prev" data-cam="'+name+'" style="position:relative;height:64px;background:linear-gradient(#2a3140,#1a2029);border-radius:6px;overflow:hidden;margin-top:6px">'+
+      '<div class="osd-tl" style="position:absolute;left:0;top:0;background:rgba(0,0,0,.92);border:1px solid #a33"></div>'+
+      '<div class="osd-br" style="position:absolute;background:rgba(0,0,0,.92);border:1px solid #a33"></div>'+
+      '<span style="position:absolute;left:4px;top:2px;font-size:10px;color:#f88">12.06.2026 01:23:45</span>'+
+      '<span style="position:absolute;right:4px;bottom:2px;font-size:10px;color:#f88">Camera 01</span>'+
+      '</div>';
+    cw.appendChild(d);
+    for(const el of d.querySelectorAll('[data-path]')){
+      const v = getPath(cfg, el.dataset.path);
+      if(el.type==='checkbox') el.checked = !!v;
+      else if(el.tagName==='SELECT' || v!=null) el.value = v;
+      if(el.dataset.path.includes('osd_mask')) el.addEventListener('input', ()=>updateOsdPrev(name));
+    }
+    updateOsdPrev(name);
+  }
+  const tb = document.getElementById('cfg-di-table');
+  tb.innerHTML = '<tr><th>Чекпоинт</th><th>kind</th><th>R open</th><th>R close</th><th>DI перед</th><th>DI после</th><th>max_open_s</th><th>dedupe_s</th><th>capture_ttl_s</th><th>auto_open</th></tr>';
+  for(const [name, c] of Object.entries(cfg.checkpoints||{})){
+    const sel = (path, cur, opts) => { let h='<select data-path="'+path+'">';
+      for(const o of opts) h+='<option'+(String(o)===String(cur)?' selected':'')+'>'+o+'</option>';
+      return h+'</select>'; };
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td><b>'+name+'</b></td>'+
+      sel('checkpoints.'+name+'.kind', c.kind, ['entry','exit'])+
+      sel('checkpoints.'+name+'.open_relay', c.open_relay, [0,1,2,3])+
+      sel('checkpoints.'+name+'.close_relay', c.close_relay, [0,1,2,3])+
+      sel('checkpoints.'+name+'.di_before', c.di_before, [0,1,2,3])+
+      sel('checkpoints.'+name+'.di_after', c.di_after, [0,1,2,3])+
+      '<td><input type="number" data-path="checkpoints.'+name+'.max_open_s" value="'+(c.max_open_s??120)+'" style="width:76px"></td>'+
+      '<td><input type="number" data-path="checkpoints.'+name+'.dedupe_s" value="'+(c.dedupe_s??2)+'" style="width:66px"></td>'+
+      '<td><input type="number" data-path="checkpoints.'+name+'.capture_ttl_s" value="'+(c.capture_ttl_s??30)+'" style="width:66px"></td>'+
+      '<td><label><input type="checkbox" data-path="checkpoints.'+name+'.auto_open"> auto</label></td>';
+    tb.appendChild(tr);
+  }
+  const fc = document.getElementById('cfg-formats'); fc.innerHTML='';
+  const codes = String((cfg.anpr||{}).formats||'ru').split(',').map(s=>s.trim()).filter(Boolean);
+  for(const f of FMTS){
+    const l = document.createElement('label'); l.style.marginRight='8px';
+    const cb = document.createElement('input'); cb.type='checkbox'; cb.dataset.fmt=f;
+    cb.checked = codes.includes(f);
+    l.appendChild(cb); l.appendChild(document.createTextNode(' '+f+' ')); fc.appendChild(l);
+  }
+  for(const el of document.querySelectorAll('#tab4 [data-path]')){
+    if(el.closest('#cfg-cams') || el.closest('#cfg-di-table')) continue;
+    const v = getPath(cfg, el.dataset.path);
+    if(el.type==='checkbox') el.checked = !!v;
+    else if(el.tagName==='SELECT' || v!=null) el.value = v;
+  }
+}
+function collectCfg(){
+  const out = JSON.parse(JSON.stringify(_cfg||{}));
+  for(const el of document.querySelectorAll('#tab4 [data-path]')){
+    let v = val(el);
+    const orig = getPath(_cfg||{}, el.dataset.path);
+    // пустое поле + ключа не было -> не создавать (иначе ложный changed-path)
+    if(orig === undefined && (v === '' || v === null || v === false)) continue;
+    // типы сохраняем как на сервере (select/text всегда строка в DOM)
+    if(typeof orig === 'number' && typeof v === 'string') v = v === '' ? null : Number(v);
+    setPath(out, el.dataset.path, v);
+  }
+  const codes = [...document.querySelectorAll('#cfg-formats input:checked')].map(i=>i.dataset.fmt);
+  if(out.anpr) out.anpr.formats = codes.join(',');
+  return out;
+}
+async function loadCfg(){
+  try{
+    const r = await fetch('/api/config'); const j = await r.json();
+    _cfgToken = j.restart_token;
+    renderCfg(j.config); statusCfg(j);
+  }catch(e){ console.error(e); }
+}
+async function saveCfg(){
+  const body = collectCfg();
+  const r = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(body)});
+  const j = await r.json().catch(()=>({}));
+  const msg = document.getElementById('cfg-msg');
+  if(!r.ok){ msg.textContent = 'Ошибка (на диск НЕ записано):\\n'+(j.detail||r.status);
+    msg.style.color='#ff8f8f'; }
+  else{
+    const rr = j.restart_required||[];
+    msg.textContent = rr.length ? ('Сохранено. Для: '+rr.join('; ')+' — нужен рестарт (кнопка справа)')
+      : 'Сохранено. Hot-секции применены без рестарта';
+    msg.style.color = rr.length ? '#ffce7a' : '#7fd79a';
+  }
+  loadCfg();
+}
+function statusCfg(j){
+  const st = j && j.watch ? j.watch : null;
+  const ban = document.getElementById('cfg-banner');
+  if(st && st.last_error){ ban.style.display='block';
+    ban.textContent = '⚠ config невалиден (внешнее изменение) — работаем со старыми значениями: '+st.last_error.reason; }
+  else ban.style.display='none';
+}
+async function restartCfg(){
+  if(!confirm('Перезапустить kpp.service и kpp-shadow.service?\\n(страница отключится на несколько секунд)')) return;
+  const r = await fetch('/api/config/restart', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({confirm: _cfgToken, units: ['kpp.service','kpp-shadow.service']})});
+  const j = await r.json().catch(()=>({}));
+  alert(r.ok ? 'Перезапуск запущен: '+(j.units||[]).join(', ') : 'Ошибка: '+(j.detail||r.status));
+}
 setInterval(refresh, 2000); refresh();
 loadCars(); loadTraffic(); setInterval(loadTraffic, 15000);
 setInterval(() => { if (!document.getElementById('tab3').classList.contains('hidden')) loadDi(); }, 2000);
+if (location.hash === '#2') showTab(2);
 </script></body></html>"""
 
 
@@ -629,5 +1064,39 @@ def make_app(app: AppState) -> FastAPI:
                 "status": v.status,
             })
         return out
+
+    # ---- настройки (фаза 3): config v2, маски секретов, hot-apply, аудит ----
+    @api.get("/api/config", dependencies=[Depends(_check_auth)])
+    def cfg_get():
+        return app.config_view()
+
+    @api.post("/api/config", dependencies=[Depends(_check_auth)])
+    async def cfg_post(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "config: нужен JSON-объект")
+        ok, errors, extra = app.apply_config(body)
+        if not ok:
+            raise HTTPException(400, "\n".join(errors))   # диск не изменён
+        return {"ok": True, **extra}
+
+    @api.get("/api/config/status", dependencies=[Depends(_check_auth)])
+    def cfg_status():
+        return app.config_status()
+
+    class RestartReq(BaseModel):
+        confirm: str = ""
+        units: list[str] = []
+
+    @api.post("/api/config/restart", dependencies=[Depends(_check_auth)])
+    def cfg_restart(req: RestartReq):
+        if req.confirm != app.restart_token:
+            raise HTTPException(400, "нужен confirm-токен (GET /api/config/status)")
+        ok, msg, sel = app.do_restart(req.units)
+        if not ok:
+            raise HTTPException(400, msg)
+        return {"ok": True, "units": sel,
+                "note": "рестарт запущен (kpp/kpp-shadow); anpr-* — не трогаем"}
 
     return api

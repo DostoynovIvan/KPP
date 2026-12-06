@@ -13,3 +13,6 @@ rtsp-creds.txt
 ^envs/
 shadow/crops/
 anpr-web/
+.env
+tests/report-*.txt
+shadow/snaps/
