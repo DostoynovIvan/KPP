@@ -23,3 +23,9 @@ config.example.json.bak*
 
 # частная документация заказчика (учётные данные)
 .docs/manual/
+
+# фАЗА VAULT: ключ vault (секрет установки, 0600) — только на диске
+.vault.key
+secrets.db
+secrets.db-wal
+secrets.db-shm
