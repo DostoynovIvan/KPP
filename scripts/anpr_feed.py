@@ -13,33 +13,55 @@ import urllib.request
 import base64
 import json
 import time
+from urllib.parse import urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Точечная переопределимость (тесты / config v2, F3): env-переменные,
+# дефолты — текущая живая топология.
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_PATH = os.environ.get("KPP_CONFIG", os.path.join(ROOT, "config.json"))
+WS = os.environ.get("KPP_ANPR_WS", "ws://127.0.0.1:8310/ws/stream")
+VIEW = os.environ.get("KPP_ANPR_VIEW", "http://127.0.0.1:8320")
+CAM_URLS = json.loads(os.environ.get("KPP_CAM_URLS", json.dumps({
+    "entry": "http://127.0.0.1:8780/cam/entry/stream",
+    "exit": "http://127.0.0.1:8780/cam/exit/stream",
+})))
 
 KEY = ""
 for line in open("/home/ivan/.openclaw/workspace/kpp/.env"):
     line = line.strip()
     if line.startswith("ANPR_API_KEY="):
         KEY = line.split("=", 1)[1]
-WS = "ws://127.0.0.1:8310/ws/stream"
-VIEW = "http://127.0.0.1:8320"
-CAM_URLS = {
-    "entry": "http://127.0.0.1:8780/cam/entry/stream",
-    "exit": "http://127.0.0.1:8780/cam/exit/stream",
-}
-KPP_AUTH = base64.b64encode(b"kpp:kpp").decode()  # подменяется из .env kpp
 
 
 def _kpp_auth():
     import json
-    cfg = json.load(open("/home/ivan/.openclaw/workspace/kpp/config.json"))
+    cfg = json.load(open(CONFIG_PATH))
     ui = cfg.get("ui", {})
     return base64.b64encode(
         f"{ui.get('user','kpp')}:{ui.get('pass','kpp-dev')}".encode()).decode()
 
 
-def mjpeg_frames(url: str, q: asyncio.Queue, loop: asyncio.AbstractEventLoop):
-    """Блокирующий читатель MJPEG (в потоке): вырезает JPEG-кадры."""
+def _load_config() -> dict:
+    try:
+        return json.load(open(CONFIG_PATH))
+    except Exception:
+        return {}
+
+
+def mjpeg_frames(name: str, url: str, q: asyncio.Queue,
+                 loop: asyncio.AbstractEventLoop):
+    """Блокирующий читатель MJPEG (в потоке): вырезает JPEG-кадры.
+
+    OSD-маска (наш фидер, не anpr): декод→mask_osd→ре-энкод ПЕРЕД отправкой
+    в anpr (таймкод TL / «Camera 01» BR — см. kpp/osd_mask.py, дизайн §1).
+    """
     import http.client
     from urllib.parse import urlparse
+    from kpp.osd_mask import apply_mask_to_jpeg, mask_cfg_from_config
+    cfg = _load_config()
+    mask = mask_cfg_from_config(cfg, camera=name)
     u = urlparse(url)
     try:
         c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
@@ -48,6 +70,7 @@ def mjpeg_frames(url: str, q: asyncio.Queue, loop: asyncio.AbstractEventLoop):
         if r.status != 200:
             raise PermissionError(f"MJPEG {r.status} {r.reason}")
         buf = b""
+        mask_fail = 0
         while True:
             chunk = r.read(65536)
             if not chunk:
@@ -63,6 +86,14 @@ def mjpeg_frames(url: str, q: asyncio.Queue, loop: asyncio.AbstractEventLoop):
                     break
                 frame = buf[i:j + 2]
                 buf = buf[j + 2:]
+                if mask.get("enabled", True):
+                    try:
+                        frame = apply_mask_to_jpeg(frame, mask)
+                    except Exception:
+                        mask_fail += 1
+                        if mask_fail == 1:
+                            print(f"[feed] {name}: mask fail — кадры без маски",
+                                  flush=True)
                 loop.call_soon_threadsafe(q.put_nowait, frame)
         c.close()
     except Exception as e:
@@ -73,8 +104,10 @@ def mjpeg_frames(url: str, q: asyncio.Queue, loop: asyncio.AbstractEventLoop):
 async def _post_view(ev: dict):
     import http.client
     try:
-        c = http.client.HTTPConnection("127.0.0.1", 8320, timeout=3)
-        c.request("POST", "/ingest",
+        u = urlparse(VIEW)
+        c = http.client.HTTPConnection(u.hostname or "127.0.0.1",
+                                       u.port or 8320, timeout=3)
+        c.request("POST", (u.path or "") + "/ingest",
                   body=json.dumps(ev, ensure_ascii=False).encode(),
                   headers={"Content-Type": "application/json"})
         c.getresponse().read()
@@ -88,7 +121,7 @@ async def feed_cam(name: str, url: str):
     q: asyncio.Queue = asyncio.Queue(maxsize=16)
     while True:
         loop = asyncio.get_running_loop()
-        loop.run_in_executor(None, mjpeg_frames, url, q, loop)
+        loop.run_in_executor(None, mjpeg_frames, name, url, q, loop)
         try:
             async with websockets.connect(
                     WS, subprotocols=["anpr", f"anpr.key.{KEY}"], max_size=None) as ws:
@@ -126,14 +159,18 @@ async def feed_cam(name: str, url: str):
 
                 tasks = [asyncio.create_task(sender()),
                          asyncio.create_task(receiver())]
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for t in tasks:
-                    t.cancel()
-                for t in done:
-                    try:
-                        t.result()
-                    except Exception as e:
-                        print(f"[feed] {name}: loop end {e!r}", flush=True)
+                try:
+                    done, _ = await asyncio.wait(
+                        tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for t in done:
+                        try:
+                            t.result()
+                        except Exception as e:
+                            print(f"[feed] {name}: loop end {e!r}", flush=True)
+                finally:
+                    for t in tasks:
+                        t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
                 break  # reconnect
         except Exception as e:
             print(f"[feed] {name}: ws error {e!r}, retry in 5s", flush=True)

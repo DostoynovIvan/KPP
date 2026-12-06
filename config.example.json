@@ -1,30 +1,60 @@
 {
-  "repo": {
-    "backend": "firebird",
-    "host": "192.0.2.55",
-    "port": 3050,
-    "database": "C:/test/NumberOk/NumberOk.fdb",
-    "user": "SYSDBA",
-    "password": "CHANGE_ME",
-    "page_size": 8192
+ "repo": {
+  "backend": "firebird",
+  "host": "192.0.2.55",
+  "port": 3050,
+  "database": "C:/test/NumberOk/NumberOk.fdb",
+  "user": "SYSDBA",
+  "password": "CHANGE_ME",
+  "page_size": 8192
+ },
+ "dry_run": true,
+ "auto_open": false,
+ "modbus": {
+  "enabled": true,
+  "host": "192.0.2.58",
+  "port": 502,
+  "unit": 3,
+  "poll_s": 0.5
+ },
+ "checkpoints": {
+  "entry": {
+   "kind": "entry",
+   "open_relay": 1,
+   "close_relay": 0,
+   "di_before": 0,
+   "di_after": 1,
+   "max_open_s": 120,
+   "dedupe_s": 2,
+   "capture_ttl_s": 30
   },
-  "dry_run": true,
-  "auto_open": false,
-  "modbus": {
-    "enabled": true,
-    "host": "192.0.2.58",
-    "port": 502,
-    "unit": 3,
-    "poll_s": 0.5
-  },
-  "checkpoints": {
-    "entry": { "kind": "entry", "open_relay": 1, "close_relay": 0, "di_before": 0, "di_after": 1, "max_open_s": 120, "dedupe_s": 2, "capture_ttl_s": 30 },
-    "exit":  { "kind": "exit",  "open_relay": 2, "close_relay": 3, "di_before": 2, "di_after": 3, "max_open_s": 120, "dedupe_s": 2, "capture_ttl_s": 30 }
-  },
-  "cameras": {
-    "entry": "rtsp://admin:***@192.0.2.60:554/Streaming/Channels/101",
-    "exit": "rtsp://admin:***@192.0.2.64:554/Streaming/Channels/101"
-  },
-  "recognizer": "mock",
-  "ui": { "host": "0.0.0.0", "port": 8780, "user": "kpp", "pass": "CHANGE_ME" }
+  "exit": {
+   "kind": "exit",
+   "open_relay": 2,
+   "close_relay": 3,
+   "di_before": 2,
+   "di_after": 3,
+   "max_open_s": 120,
+   "dedupe_s": 2,
+   "capture_ttl_s": 30
+  }
+ },
+ "cameras": {
+  "entry": "rtsp://admin:***@192.0.2.60:554/Streaming/Channels/101",
+  "exit": "rtsp://admin:***@192.0.2.64:554/Streaming/Channels/101"
+ },
+ "recognizer": "mock",
+ "ui": {
+  "host": "0.0.0.0",
+  "port": 8780,
+  "user": "kpp",
+  "pass": "CHANGE_ME"
+ },
+ "osd_mask": {
+  "enabled": true,
+  "tl_w": 0.62,
+  "tl_h": 0.085,
+  "br_x": 0.65,
+  "br_y": 0.915
+ }
 }

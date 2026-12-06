@@ -58,12 +58,10 @@ def main():
     from anpr.pipeline import infer_image
     # MASK OSD: камеры КПП (Hikvision) рисуют таймкод (верх-лево) и
     # "Camera 01" (низ-право) поверх картинки — детектор читал их как таблички
-    # (доказано 2026-12-05: "114954" = таймкод 11:49:54). Маскируем пропорционально.
-    import numpy as _np
-    H, W = img.shape[:2]
-    m = img.copy()
-    m[0:int(H * 0.085), 0:int(W * 0.62)] = 0      # таймкод: 12-05-2026 Sat 17:17:41
-    m[int(H * 0.915):, int(W * 0.65):] = 0        # "Camera 01"
+    # (доказано 2026-12-05: "114954" = таймкод 11:49:54). Маска — общая функция
+    # (kpp/osd_mask.py, та же, что в anpr-фидере); дефолтные пропорции.
+    from kpp.osd_mask import mask_osd
+    m = mask_osd(img)
     reads = infer_image(m, det, reader, formats=settings.plate_format_list)
 
     os.makedirs(args.out_dir, exist_ok=True) if args.out_dir else None
