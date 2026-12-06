@@ -165,6 +165,11 @@ def migrate_v2_to_v3(cfg: dict) -> dict:
                                             "заказчика (DI4–5/R4–5)"})
         out.setdefault("devices", {})["con"] = dev
         out.pop("modbus", None)
+    # фАЗА 7.3: api (публичный /v1) — дефолт dev/live: включён + 60/min
+    api = cfg.get("api") if isinstance(cfg.get("api"), dict) else {}
+    out["api"] = {"enabled": bool(api.get("enabled", True)),
+                  "rate_limit_per_min": int(api.get(
+                      "rate_limit_per_min", 60))}
     return out
 
 
@@ -518,6 +523,16 @@ def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
         _err(errors, "dry_run", "bool")
     if "dev_cams" in cfg and not isinstance(cfg["dev_cams"], bool):
         _err(errors, "dev_cams", "bool")
+    if "api" in cfg:
+        api = cfg["api"]
+        if not isinstance(api, dict):
+            _err(errors, "api", "объект {enabled, rate_limit_per_min}")
+        else:
+            if "enabled" in api and not isinstance(api["enabled"], bool):
+                _err(errors, "api.enabled", "bool")
+            r = api.get("rate_limit_per_min")
+            if r is not None and (not _is_int(r) or not 1 <= r <= 100000):
+                _err(errors, "api.rate_limit_per_min", "целое 1..100000")
 
     devices = cfg.get("devices") or {}
     if not isinstance(devices, dict):

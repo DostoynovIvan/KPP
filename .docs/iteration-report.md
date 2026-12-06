@@ -265,8 +265,8 @@ kpp/reports/kpp_all_2026-12-06_2359.{xlsx,csv} (gitignore).
   маппингу; pyserial установлен только в dev-окружении для тестов).
 
 ### Осталось в 7.1 (по plan §8)
-- 7.1c: Driver-абстракция — **сделано (этот раздел ниже)**; API-токены
-  (design §5) — ещё не сделаны (осталось в 7.1).
+- 7.1c: Driver-абстракция — **сделано (раздел 7.1c ниже)**; API-токены —
+  **сделаны в ФАЗЕ 7.3 (этот отчёт, раздел ниже)**.
 - 7.1d: live-перевод v3 с заказчиком (окно простоя): деплой + рестарт
   (авто-миграция подхватит), верификация камер/DI/шлагбаумов, откат =
   `python3 -m kpp.config_v3 --restore` + рестарт.
@@ -324,3 +324,78 @@ read_di/onvif; встроенные + плагины; ошибки изолир�
   сбрасывается — как при любом рестарте.
 - ANPR .env (ANPR_PLATE_FORMATS/THRESHOLD) — пишется при save (без смены
   значения — не трогается).
+
+## ФАЗА 7.3 — API-токены + публичный REST /v1 (06.12.2026)
+
+План §8 7.3 + design §3 «API-токены» (нумерация design: §3, в плане — «§5»
+по старой редакции; curl-примеры §3.5 доки — проходят как есть).
+
+### Что сделано
+
+- **kpp/tokens.py** (новый): opaque-токен `kpp_<64 hex>` (secrets.token_hex,
+  НЕ JWT). Хранение — SQLite `tokens.db` рядом с config.json (0600): только
+  SHA-256 хэш + метаданные (name, scopes, created, expires, revoked,
+  last_used, last_ip). One-time show: значение — один раз при create/rotate;
+  дальше только prefix `kpp_<8 hex>`. Audit per-token: последние 200 вызовов
+  (ring-buffer: ts, method, path, ip, scope, status). Rate-limit: per-IP
+  token-bucket `api.rate_limit_per_min` (дефолт 60) → 429 + Retry-After.
+  Revoke — мгновенно (проверка на каждый запрос).
+- **Scopes (7)**: read:crossings / read:analytics / read:vehicles / read:db /
+  write:config / control:actuator / admin. Дефолт создания — read-only
+  (read:crossings); write:config и control:actuator — с confirm() в UI
+  («ОСТОРОЖНО»-подпись в скопах).
+- **kpp/api_v1.py** (новый): публичный /v1, авторизация ТОЛЬКО токеном
+  (Basic на /v1 — 401; исключение /v1/admin/* — Basic ИЛИ Bearer-admin, как
+  в curl-примерах доки; /v1/health — без токена, liveness). Эндпоинты:
+  GET /v1/crossings (from/to/checkpoint/limit/offset; cp1|cp2|entry|exit),
+  GET /v1/analytics/{summary,dwell,incidents} (те же агрегаты, что вкладка
+  Аналитика: m1–m8), GET /v1/vehicles + /v1/vehicles/{plate}, GET
+  /v1/db/{kpp_crossings|kpp_events|kpp_di_events|kpp_passes|kpp_cars}
+  (read-only через наш слой repo, НЕ прямой Firebird; кreds-клиенту не
+  отдаются), PUT/POST /v1/config (та же валидация v3, 422 с деталями),
+  POST /v1/actuate {checkpoint, action} (только через движок → Driver-слой,
+  whitelist/аудит RelayManager), /v1/admin/tokens (list/create/revoke/
+  rotate/audit). Ошибки: 401 без деталей, 403 «нужен scope …» +
+  X-Required-Scope, 429 + Retry-After, 404/422 человекочитаемые.
+- **Флаг**: api.enabled (hot, дефолт true) + api.rate_limit_per_min —
+  config v3 (и v2-view) + секция «Безопасность/сервисы» UI (чекбокс hot +
+  rate-limit). Откат — один флажок: /v1/* → 404 (health — liveness).
+- **UI**: секция «API-токены»: create (name, scopes-чекбоксы с
+  human-описаниями, ttl 1d/30d/1y/never), one-time show (зелёный блок
+  «показывается ОДИН раз» + предупреждение хранить в секретах), таблица
+  (name/prefix/scopes/created/до/last-used/статус), audit (последние 200),
+  rotate (confirm; старое умирает мгновенно), revoke (confirm).
+  /api/tokens* (UI Basic) — те же операции, что /v1/admin/tokens.
+- **Миграция v2→v3**: api {enabled:true, rate_limit_per_min:60} добавляется
+  детерминированно; classify_restart: api.* — hot (без рестарта).
+
+### Приёмка 7.3
+- `scripts/test_product.py --full` — **GREEN**: A+B 244, C e2e 58, D lpr 8,
+  E feed 1 (отчёт tests/report-2026-12-06_174453.txt).
+  Unit: tests/test_tokens.py — 9 (хэш-only в db, 0600, one-time,
+  revoke/rotate/expiry, audit ring ≤200, rate-limit, scopes-валидация).
+  E2E: tests/e2e/test_v1.py — 10 (жизненный цикл через UI: create →
+  one-time show → Bearer-использование → rotate → revoke → 401;
+  значение НЕ в списке/аудите; scope-нарушение 403; Basic на /v1 — 401;
+  429 при rate_limit_per_min=1; read:db на seed (kpp_cars/kpp_passes);
+  /v1/config write (валидные/невалидные v3-тела); actuate (dry-run dev);
+  api.enabled=false → 404; curl-примеры design §3.5 как есть, включая
+  аудит-эндпоинт).
+- node --check по evaluated-HTML — OK.
+- Скрин: .docs/shots/settings_v3_api_tokens.png (секция «Безопасность/
+  сервисы»: /v1-флаг, rate-limit, create, scopes, one-time show, таблица,
+  audit).
+- Live-сервисы не тронуты; anpr-pipeline/Firebird-схема/anpr-feed — не
+  тронуты (read:db — только через наш слой repo).
+
+### Риск-заметки
+- tokens.db — новый файл рядом с config.json (0600): при live-деплое
+  (7.1d) создастся автоматически; бэкап-схему на tokens.db — при 7.1d
+  (сейчас — только config-бэкапы).
+- Rate-limit per-IP (не per-token) — по design §3.3 (честнее против
+  brute-force); per-token лимиты — later (задел в TokenStore.rate_check).
+- /v1/admin/* принимает UI Basic — по curl-примерам доки; при live
+  пробросе порта наружу заказчику НЕ пробрасывать /v1/admin (LAN-only)
+  или выдать отдельный admin-токен.
+- Master-key/Fernet из design §4.1 — НЕ введён (решение задачи: SHA-256
+  без vault, vault — отдельная подзадача 7.x).
