@@ -144,9 +144,13 @@ async def _post_view(ev: dict):
 
 
 async def feed_cam(name: str, url: str):
+    """Поток камеры: MJPEG → маска → WS. Faza 7.6: reconnect — при смерти
+    MJPEG-читателя (камера/mediamtx перезапустились) или обрыве WS сессия
+    переподключается (backoff), а не рвёт процесс (раньше break после
+    первой смерти reader'а — feed умирал на первом сбросе соединения)."""
     import websockets
-    q: asyncio.Queue = asyncio.Queue(maxsize=16)
     while True:
+        q: asyncio.Queue = asyncio.Queue(maxsize=16)
         loop = asyncio.get_running_loop()
         loop.run_in_executor(None, mjpeg_frames, name, url, q, loop)
         try:
@@ -208,10 +212,14 @@ async def feed_cam(name: str, url: str):
                     for t in tasks:
                         t.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
-                break  # reconnect
+                # сессия закончилась (MJPEG-ридер умер/EOF) — reconnect
+                await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             print(f"[feed] {name}: ws error {e!r}, retry in 5s", flush=True)
             await asyncio.sleep(5)
+        del q
 
 
 async def main():

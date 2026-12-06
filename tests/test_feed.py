@@ -32,6 +32,20 @@ def _free_port():
     return p
 
 
+def _wait_port(port: int, timeout: float = 10.0):
+    """Faza 7.6: детерминированный старт — ждём, пока mock реально слушает
+    (раньше race: под нагрузкой полного прогона feed подключался до bind
+    mock-MJPEG → ConnectionRefused → 0 кадров → RED)."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            socket.create_connection(("127.0.0.1", port), 0.3).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"port {port} не поднялся за {timeout}s")
+
+
 def _osd_frame_jpeg():
     """Кадр 640x360 «как у Hikvision»: тёмный фон, табличка в центре,
     таймкод TL, «Camera 01» BR."""
@@ -148,7 +162,9 @@ def test_feed_masks_osd_and_forwards_events():
 
     mjpeg = MockMJPEG()
     mjpeg.start()
+    _wait_port(mjpeg.port)
     ingest = MockIngest()
+    _wait_port(ingest.port)
     frames: list[bytes] = []
 
     async def ws_handler(ws):
