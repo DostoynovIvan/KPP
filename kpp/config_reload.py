@@ -75,9 +75,11 @@ class ConfigWatcher(threading.Thread):
             self._fail("; ".join(errors[:5]))
             return
         try:
-            # фАЗА 7.1a: v3 на диске — движок/UI работают через v2-view
-            self.on_reload(v3_to_v2_view(cfg)
-                           if cfg.get("schema") == SCHEMA_V3 else cfg)
+            # фАЗА 7.1b: движок — v2-view, а self._cfg (UI/API) — raw с диска
+            if cfg.get("schema") == SCHEMA_V3:
+                self.on_reload(v3_to_v2_view(cfg), raw=cfg)
+            else:
+                self.on_reload(cfg)
         except Exception as e:  # noqa: BLE001
             self._fail(f"on_reload: {type(e).__name__} (старые значения)")
             return

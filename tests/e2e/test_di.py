@@ -40,8 +40,8 @@ def test_e2e_settings_logic_hot(page, kpp_server):
         "&& document.querySelector('input[data-path=\\'shadow.motion_thresh\\']') "
         ".value !== ''", timeout=8000)
 
-    # смена cooldown_s (hot, engine.reload_cfgs) — без рестарта
-    page.locator('input[data-path="checkpoints.entry.cooldown_s"]').fill("7")
+    # смена cooldown_s (hot, engine.reload_cfgs) — без рестарта (7.1b: v3-путь)
+    page.locator('input[data-path="checkpoints.cp1.logic.cooldown_s"]').fill("7")
     # crossings_source остаётся shadow (статус-кво фазы 4)
     src = page.locator('select[data-path="shadow.crossings_source"]').input_value()
     assert src == "shadow"
@@ -55,11 +55,12 @@ def test_e2e_settings_logic_hot(page, kpp_server):
     j = page.context.request.get(base + "/api/state", headers=auth).json()
     assert j["crossings_source"] == "shadow"
     cfg = page.context.request.get(base + "/api/config", headers=auth).json()
-    assert cfg["config"]["checkpoints"]["entry"]["cooldown_s"] == 7
+    assert cfg["config"]["checkpoints"]["cp1"]["logic"]["cooldown_s"] == 7
 
 
 def test_e2e_settings_hands_off_400(page, kpp_server):
-    """DI4/R4 из UI недоступны (select'ы только 0–3), валидатор — 400."""
+    """7.1b: reserved-DI (4, 5 — автоматика заказчика) из UI недоступны,
+    валидатор — 400 с human-ошибкой, диск не меняется."""
     base = kpp_server["base_url"]
     auth = {"Authorization": kpp_server["auth"]}
     page.goto(base + "/")
@@ -68,19 +69,18 @@ def test_e2e_settings_hands_off_400(page, kpp_server):
         "document.querySelector('input[data-path=\\'shadow.motion_thresh\\']') "
         "&& document.querySelector('input[data-path=\\'shadow.motion_thresh\\']') "
         ".value !== ''", timeout=8000)
-    opts = page.eval_on_selector(
-        'select[data-path="checkpoints.entry.di_before"]',
-        "el => Array.from(el.options).map(o => o.value)")
-    assert opts == ["0", "1", "2", "3"], "select DI: только 0–3 (hands-off)"
-    # прямой POST с di=4 → 400, диск не меняется
+    # 7.1b: DI — строки «устройство+канал» в карточке чекпоинта
+    ch = page.locator('#cp-cp1 [data-row="sensors"] [data-field="channel"]').first
+    assert ch.input_value() in ("0", "1", "2", "3"), "DI-канал в допустимом диапазоне"
+    # прямой POST с reserved-каналом 4 → 400, диск не меняется
     cfg = page.context.request.get(base + "/api/config", headers=auth).json()
     body = cfg["config"]
-    body["checkpoints"]["entry"]["di_before"] = 4
+    body["checkpoints"]["cp1"]["sensors"]["s1"]["channel"] = 4
     r = page.context.request.post(
         base + "/api/config",
         headers={**auth, "Content-Type": "application/json"},
         data=__import__("json").dumps(body))
     assert r.status == 400
     after = page.context.request.get(base + "/api/config", headers=auth).json()
-    assert after["config"]["checkpoints"]["entry"]["di_before"] == 0
-    assert "hands-off" in r.text()
+    assert after["config"]["checkpoints"]["cp1"]["sensors"]["s1"]["channel"] == 0
+    assert "reserved" in r.text()

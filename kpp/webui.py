@@ -41,6 +41,10 @@ HOT_CP_KEYS = {"dedupe_s", "capture_ttl_s", "max_open_s", "auto_open",
 
 def classify_restart(old: dict, new: dict) -> list[str]:
     """Изменённые ключи -> список нужных рестартов (hot-ключи отфильтрованы)."""
+    # фАЗА 7.1b: v3-пути (checkpoints.cp1.logic.X, cameras.cam1.osd_mask,
+    # devices.con.*) — hot-правила те же, по v3-форме
+    if (new or {}).get("schema") == 3 or (old or {}).get("schema") == 3:
+        return _classify_restart_v3(old, new)
     units: list[str] = []
     for path in changed_paths(old, new):
         parts = path.split(".")
@@ -56,6 +60,31 @@ def classify_restart(old: dict, new: dict) -> list[str]:
             u = (RESTART_ANPR_WEB if len(parts) > 1 and parts[1] in
                  ("formats", "detector_conf_threshold") else RESTART_ANPR_FEED)
         elif parts[0] in ("modbus", "repo"):
+            u = RESTART_KPP_SHADOW
+        else:
+            u = RESTART_KPP
+        if u not in units:
+            units.append(u)
+    return units
+
+
+def _classify_restart_v3(old: dict, new: dict) -> list[str]:
+    units: list[str] = []
+    for path in changed_paths(old, new):
+        parts = path.split(".")
+        if path == "anpr.feed.decimate":
+            continue  # hot (feed перечитывает)
+        if parts[0] == "cameras" and len(parts) >= 4 and parts[2] == "osd_mask":
+            continue  # hot (cameras.<cam>.osd_mask.*)
+        if parts[0] == "checkpoints" and len(parts) >= 4 and parts[2] == "logic" \
+                and parts[3] in HOT_CP_KEYS:
+            continue  # hot (checkpoints.<cp>.logic.*)
+        if parts[0] == "shadow":
+            continue  # hot (kpp-shadow перечитывает config)
+        if parts[0] == "anpr":
+            u = (RESTART_ANPR_WEB if len(parts) > 1 and parts[1] in
+                 ("formats", "detector_conf_threshold") else RESTART_ANPR_FEED)
+        elif parts[0] in ("devices", "repo"):
             u = RESTART_KPP_SHADOW
         else:
             u = RESTART_KPP
@@ -89,11 +118,9 @@ class AppState:
         self.di_poller = None          # DIPoller (ставит main.py; hot-rebuild)
         self.restart_token = uuid.uuid4().hex
         self.last_save = None          # {ts, actor, paths}
-        # фАЗА 7.1a: диск может быть v3 — UI/API работают через v2-view
-        # (self._cfg); raw v3 храним для merge при POST /api/config
+        # фАЗА 7.1b: self._cfg — config с диска как есть (v3 при disk v3);
+        # движок/UI-view — в main.build и on_config_reload (v2-форма)
         self._disk_schema = (raw_config or config or {}).get("schema", 2)
-        self._raw_v3 = (json.loads(json.dumps(raw_config))
-                        if self._disk_schema == 3 else None)
 
     # ------------------------------------------------------------- config API
     def current_config(self) -> dict:
@@ -104,11 +131,32 @@ class AppState:
         with self._cfg_lock:
             self._cfg = json.loads(json.dumps(cfg))
 
-    def on_config_reload(self, cfg: dict):
+    def _resolve_cam(self, cam: str) -> str:
+        """7.1b: cam-id в v3 (cam1…) и v2-имена (entry/exit) — оба
+        принимаются в API (UI/API на v3-ид; старые клиенты — по v2-именам)."""
+        cams = self.current_config().get("cameras") or {}
+        if cam in cams:
+            return cam
+        if self._disk_schema == 3 and cam in ("entry", "exit"):
+            from .config_v3 import v3_creds_engine_keys
+            for cam_id, engine_name in v3_creds_engine_keys(
+                    self.current_config()).items():
+                if engine_name == cam:
+                    return cam_id
+            # камер пока нет (напр. onvif.add первой камеры) — следующий id
+            n = 1
+            while f"cam{n}" in cams:
+                n += 1
+            return f"cam{n}"
+        return cam
+
+    def on_config_reload(self, cfg: dict, raw: dict | None = None):
         """Hot-apply (из ConfigWatcher и из POST /api/config).
 
         Применяет только hot-секции; restart-значимые — в статус/UI.
         Точка атомарной замены: engine.reload_cfgs (состояние cp сохраняется).
+        cfg — v2-форма (для движка); raw — config с диска как есть (v3 при
+        disk v3), чтобы self._cfg оставался в форме диска (UI/API v3-натив).
         """
         ui = cfg.get("ui", {})
         mb = cfg.get("modbus", {})
@@ -152,7 +200,7 @@ class AppState:
                 pass  # ui.port — restart (uvicorn) — только маркировка
         if isinstance(mb, dict) and "di_count" in mb:
             self.di_count = int(mb["di_count"])
-        self._set_cfg(cfg)
+        self._set_cfg(raw if raw is not None else cfg)
         self.repo.add_event("cfg_reload", actor="watch",
                             detail="hot-секции применены (engine/ui)")
 
@@ -209,6 +257,12 @@ class AppState:
         """
         from .creds import creds_for, read_file, write_file
         p = self._creds_path()
+        if cam != "__default__":
+            cam = self._resolve_cam(cam)   # 7.1b: v2-имя → v3-id
+        cam_ids = set((self.current_config().get("cameras") or {}).keys())
+        if password and cam != "__default__" and cam not in cam_ids and \
+                cam not in ("entry", "exit"):
+            raise HTTPException(400, "creds: cam — id камеры в config")
         if not p:
             raise HTTPException(500, "creds: путь не задан (cfg_path)")
         parsed = read_file(p)
@@ -220,8 +274,10 @@ class AppState:
             pw = password or (parsed.get("__default__", "").partition(":")[2])
             parsed["__default__"] = f"{user}:{pw}"
         else:
-            if cam not in ("entry", "exit"):
-                raise HTTPException(400, "creds: cam = entry|exit|__default__")
+            if cam not in cam_ids and cam not in ("entry", "exit"):
+                raise HTTPException(400,
+                                    "creds: cam — id камеры в config "
+                                    f"({', '.join(sorted(cam_ids))})")
             user = user or (old.partition(":")[0])
             pw = password or (old.partition(":")[2])
             parsed[cam] = f"{user}:{pw}"
@@ -292,21 +348,19 @@ class AppState:
                     old_v = c_sec.get(parts[-1]) if isinstance(c_sec, dict) else None
                     if old_v:
                         b_sec[parts[-1]] = old_v
-        ok, errors = validate_config(body)
-        if not ok:
-            return False, errors, {}   # диск НЕ изменялся
-        # фАЗА 7.1a: v2-view из UI слияем в v3-конфиг на диске
-        write_body = body
-        if self._disk_schema == 3 and self._raw_v3 is not None:
-            from .config_v3 import validate_config_v3, view_to_v3
-            merged = view_to_v3(body, self._raw_v3)
-            ok3, errors3 = validate_config_v3(merged)
-            if not ok3:
-                return False, errors3, {}   # диск НЕ изменялся
-            self._raw_v3 = json.loads(json.dumps(merged))
-            write_body = merged
-            # body (v2-view) остаётся для reload/аудита/классификации —
-            # движок в переходном режиме работает через v2-форму
+        # фАЗА 7.1b: disk==api — v3-тело валидируется v3-валидатором;
+        # hot-apply идёт через v2-view (движок в переходном режиме)
+        view = body
+        if self._disk_schema == 3:
+            from .config_v3 import validate_config_v3, v3_to_v2_view
+            ok, errors = validate_config_v3(body)
+            if not ok:
+                return False, errors, {}   # диск НЕ изменялся
+            view = v3_to_v2_view(body)
+        else:
+            ok, errors = validate_config(body)
+            if not ok:
+                return False, errors, {}   # диск НЕ изменялся
         if not self.cfg_path:
             return False, ["config: путь не задан (cfg_path)"], {}
         old_disk = self.current_config()
@@ -319,7 +373,7 @@ class AppState:
             mode = os.stat(self.cfg_path).st_mode if os.path.exists(self.cfg_path) else 0o600
             tmp = f"{self.cfg_path}.tmp-{ts}"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(write_body, f, ensure_ascii=False, indent=1)
+                json.dump(body, f, ensure_ascii=False, indent=1)
                 f.write("\n")
             os.chmod(tmp, mode & 0o777 or 0o600)
             os.replace(tmp, self.cfg_path)
@@ -349,7 +403,7 @@ class AppState:
             pass
         self.last_save = {"ts": ts, "actor": "ui", "paths": paths[:20]}
         restart_required = classify_restart(old_disk, body)
-        self.on_config_reload(body)   # hot-секции (ошибка не критична — в статусе)
+        self.on_config_reload(view, raw=body if self._disk_schema == 3 else None)
         return True, [], {"restart_required": restart_required, "backup": bak}
 
     def config_status(self) -> dict:
@@ -621,6 +675,7 @@ HTML = """<!doctype html>
 
 <div id="tab4" class="hidden">
 <div id="cfg-banner" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:8px;background:#3d2c14;color:#ffce7a"></div>
+<div id="cfg-mig-banner" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:8px;background:#3d2c14;color:#ffce7a">⚠ Конфиг старой версии (schema 2). Он будет автоматически перемигрирован на v3 при следующем рестарте kpp (бэкап config.json.bak-v2 сохраняется). Редактирование возможно в текущей форме.</div>
 <div class="card">
   <div class="btns" style="margin-top:0;align-items:center">
     <button class="open" onclick="saveCfg()">Сохранить</button>
@@ -630,6 +685,7 @@ HTML = """<!doctype html>
   <div class="hint" style="margin-top:6px">Изменения пишутся в config.json (каждый раз создаётся бэкап). Секции с пометкой «hot» применяются без рестарта; для остальных — кнопка «Перезапустить сервисы».</div>
 </div>
 
+<div id="cfg-v2">
 <div class="card" style="margin-top:14px">
   <h3 style="margin:0 0 4px">1. Камеры — источник кадров, креды, ONVIF</h3>
   <div class="hint" style="margin-bottom:10px">Логин/пароль каждой камеры задаются на её карточке ниже. Хранятся ТОЛЬКО в файле rtsp-creds.txt (0600, вне git): не в config.json, не в URL, не в логах. Применяются после перезапуска kpp и shadow.</div>
@@ -749,6 +805,115 @@ HTML = """<!doctype html>
     <div class="hint">Адрес, порт, путь к базе, логин, пароль (write-only). Рестарт: kpp + shadow.</div></div>
 </div>
 </div>
+
+<div id="cfg-v3">
+<div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 4px">1. Камеры (N)</h3>
+  <div class="hint" style="margin-bottom:10px">Каждая камера привязана к чекпоинту (основная для номера). Логин/пароль — на карточке (write-only, rtsp-creds.txt). ONVIF — поиск, профили, RTSP-URL, PTZ.</div>
+  <div id="cfg-cams-v3"></div>
+  <button class="st" onclick="cpAddCam()">+ Добавить камеру</button>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 4px">2. Чекпоинты (N) — логика проезда</h3>
+  <div class="hint" style="margin-bottom:10px">Чекпоинт — точка контроля (въезд/выезд/парковка). Датчики и актуаторы — по устройствам (секция 3): канал одного устройства не может обслуживать два чекпоинта; reserved-каналы (автоматика заказчика) блокируются.</div>
+  <div id="cfg-cps"></div>
+  <button class="st" onclick="cpAddCp()">+ Добавить чекпоинт</button>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 4px">3. Устройства (контроллеры / актуаторы)</h3>
+  <div class="hint" style="margin-bottom:10px">Физические устройства: контроллеры (Modbus), ONVIF-камеры, dry (демо), webhook (любой HTTP). Reserved-каналы — какие DI/DO заняты автоматикой заказчика (не использовать).</div>
+  <div id="cfg-devs"></div>
+  <button class="st" onclick="devAdd()">+ Добавить устройство</button>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 4px">4. ANPR (anpr-pipeline)</h3>
+  <div class="fld">
+    <label>Форматы номеров для распознавания</label>
+    <div id="cfg-formats" style="margin:4px 0"></div>
+    <div class="hint">Записываются в файл .env (ANPR_PLATE_FORMATS) и действуют после перезапуска anpr-web (кнопка ниже). anpr-feed не трогаем — подхватит сам.</div>
+  </div>
+  <div class="fld">
+    <label>Порог обнаружения (0–1)</label>
+    <input type="number" step="0.05" min="0.05" max="0.95" data-path="anpr.detector_conf_threshold" style="width:90px">
+    <div class="hint">Насколько уверенно детектор должен видеть «табличку». Чем выше — тем строже: меньше ложных, больше пропусков. Применяется к LPR-снапшотам со следующего кадра; к pipeline anpr-web — после его перезапуска.</div>
+  </div>
+  <div class="fld">
+    <label>Децимация кадров (1 из N в ANPR)</label>
+    <input type="number" data-path="anpr.feed.decimate" style="width:70px">
+    <div class="hint">Снижает нагрузку на ANPR. Hot: anpr-feed подхватит за ~10 с без рестарта.</div>
+  </div>
+  <div class="btns" style="margin-top:8px">
+    <button class="st" onclick="anprWebRestart()">Перезапустить anpr-web</button>
+    <span class="hint">С подтверждением и записью в журнал. anpr-feed не перезапускается (исключён).</span>
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 4px">5. Тень / распознавание (kpp-shadow)</h3>
+  <div class="fld"><label>Порог обнаружения движения</label>
+    <input type="number" step="0.001" data-path="shadow.motion_thresh" style="width:90px">
+    <div class="hint">Разница двух кадров, выше которой считаем «есть машина». Ниже — чувствительнее (норма 0.012). Hot: без рестарта.</div></div>
+  <div class="fld"><label>Интервал сравнения кадров, с</label>
+    <input type="number" data-path="shadow.motion_check_s" style="width:80px">
+    <div class="hint">Как часто сравнивать кадры на движение. Hot: без рестарта.</div></div>
+  <div class="fld"><label>Пауза между «двумя разными машинами», с</label>
+    <input type="number" data-path="shadow.car_session_gap_s" style="width:80px">
+    <div class="hint">Столько секунд без движения — и сессия предыдущей машины закрыта. Hot: без рестарта.</div></div>
+  <div class="fld"><label>Повторно распознавать один номер не чаще, с</label>
+    <input type="number" data-path="shadow.lpr_dedup_s" style="width:80px">
+    <div class="hint">Дубли того же номера за это время в проезды не пишутся. Hot: без рестарта.</div></div>
+  <div class="fld"><label>Интервал снимков, с</label>
+    <input type="number" step="0.1" data-path="shadow.poll_s" style="width:70px">
+    <div class="hint">Как часто снимать кадр. Hot: без рестарта.</div></div>
+  <div class="fld"><label>Лимит снимков в день, шт</label>
+    <input type="number" data-path="shadow.max_snaps_day" style="width:80px">
+    <div class="hint">Защита от переполнения диска. Hot: без рестарта.</div></div>
+  <div class="fld"><label>Ширина снимка, px</label>
+    <input type="number" data-path="shadow.snap_width" style="width:80px">
+    <div class="hint">Норма 1280 px: номер ~200 px по ширине, детектор его «видит». Hot: без рестарта.</div></div>
+  <div class="fld"><label>Масштаб кадра номера (апскейл)</label>
+    <input type="number" step="0.1" data-path="shadow.lpr_scale" style="width:70px">
+    <div class="hint">Увеличение малого кадра перед OCR (1.0 = без изменения). Hot: без рестарта.</div></div>
+  <div class="fld"><label>Кто пишет таблицу проездов (KPP_CROSSINGS)</label>
+    <select data-path="shadow.crossings_source" style="width:320px">
+      <option value="shadow">shadow — по камерам (статус-кво)</option>
+      <option value="di">di — по фото-датчикам (LIVE, после разводки)</option>
+      <option value="both">both — сверка обоих контуров</option>
+    </select>
+    <div class="hint">shadow = проезды по движению в кадре; di = по фото-датчикам (dry-режим до финализации разводки). Hot: без рестарта.</div></div>
+  <div class="fld"><label>DI-контур (опрос датчиков)</label>
+    <label style="font-weight:400"><input type="checkbox" data-path="di_poll"> включать di_poll</label>
+    <div class="hint">Опрос DI0–3 и запись событий (dry-режим: шлагбаумы не реагируют, пока это dry). Hot: без рестарта.</div></div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3 style="margin:0 0 4px">6. Безопасность / сервисы</h3>
+  <div class="fld"><label>Сухой режим</label>
+    <label style="font-weight:400"><input type="checkbox" data-path="dry_run"> dry_run — без живых реле</label>
+    <div class="hint">Все решения считаются и записываются, но шлагбаумы не движутся. Страховка на отладке. Рестарт: kpp + shadow.</div></div>
+  <div class="fld"><label>Тестовые камеры</label>
+    <label style="font-weight:400"><input type="checkbox" data-path="dev_cams"> dev_cams — mock-камеры</label>
+    <div class="hint">Без сети: генерируются тестовые кадры. Рестарт: kpp.</div></div>
+  <div class="fld"><label>Логин UI</label>
+    <input type="text" data-path="ui.user" style="width:120px">
+    <div class="hint">Логин для входа в эту панель. Hot: без рестарта (может попросить перелогиниться).</div></div>
+  <div class="fld"><label>Пароль UI (пусто = не менять)</label>
+    <input type="password" data-path="ui.pass" placeholder="••••" style="width:150px" autocomplete="new-password">
+    <div class="hint">Write-only: показан маской, хранится только в config.json (0600). Hot: без рестарта.</div></div>
+  <div class="fld"><label>База (Firebird; чтение/запись только наших KPP-таблиц)</label>
+    <input type="text" data-path="repo.host" style="width:130px">
+    <input type="number" data-path="repo.port" style="width:70px">
+    <input type="text" data-path="repo.database" style="width:230px" placeholder="путь к .fdb">
+    <input type="text" data-path="repo.user" style="width:100px">
+    <input type="password" data-path="repo.password" placeholder="•••• (пусто = не менять)" style="width:160px" autocomplete="new-password">
+    <div class="hint">Адрес, порт, путь к базе, логин, пароль (write-only). Рестарт: kpp + shadow.</div></div>
+</div>
+</div>
+</div>
+
 
 <div id="tab5" class="hidden">
  <div class="card">
@@ -1227,7 +1392,7 @@ function _camCard(name, c){
     '</div>'+
     '</div>';
 }
-function renderCfg(cfg){
+function renderCfgV2(cfg){
   _cfg = cfg;
   const cw = document.getElementById('cfg-cams'); cw.innerHTML='';
   for(const [name, c] of Object.entries(cfg.cameras||{})){
@@ -1280,7 +1445,391 @@ function renderCfg(cfg){
     else if(v!=null) el.value = v;
   }
 }
+function renderCfg(cfg){
+  const v2 = document.getElementById('cfg-v2');
+  const v3el = document.getElementById('cfg-v3');
+  const isV3 = !!(cfg && cfg.schema === 3);
+  // в DOM остаётся ТОЛЬКО активный вариант (strict-локаторы e2e)
+  if(v2 && isV3) v2.remove();
+  if(v3el && !isV3) v3el.remove();
+  const ban = document.getElementById('cfg-mig-banner');
+  if(ban) ban.style.display = isV3 ? 'none' : 'block';
+  if(isV3) renderCfgV3(cfg); else renderCfgV2(cfg);
+}
+
+// ================================================================== UI v3 (7.1b)
+function _esc3(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;'); }
+function _nextId(prefix, keys){ let n=1; while((keys||[]).includes(prefix+n)) n++; return prefix+n; }
+function _devOpts(selected){
+  const devs = ((_cfg||{}).devices)||{};
+  return Object.keys(devs).map(d=>'<option value="'+d+'"'+(d===selected?' selected':'')+'>'+d+'</option>').join('');
+}
+function _cpLabel(id){
+  const c = (((_cfg||{}).checkpoints)||{})[id]||{};
+  return id+' — '+(c.label||c.kind||'');
+}
+function _rowHtml(kind, sid, s, roles){
+  const rOpts = roles.map(r=>'<option value="'+r[0]+'"'+(r[0]===(s&&s.role)?' selected':'')+'>'+r[1]+'</option>').join('');
+  return '<div class="sensor-row" data-row="'+kind+'" style="display:flex;gap:6px;align-items:center;margin:4px 0;flex-wrap:wrap">'+
+    '<span style="width:30px;color:#7a8ba3">'+sid+'</span>'+
+    '<select data-field="device" style="width:120px">'+_devOpts(s&&s.device)+'</select>'+
+    '<input type="number" data-field="channel" value="'+((s&&s.channel!=null)?s.channel:0)+'" style="width:64px" title="номер канала устройства (reserved — из секции «Устройства»)">'+
+    '<select data-field="role" style="width:240px">'+rOpts+'</select>'+
+    '<button class="st" onclick="cpDelRow(this)" title="Удалить строку">–</button>'+
+    '</div>';
+}
+function _devCardV3(id, d){
+  const isMb = /modbus/.test(d.kind||'');
+  const res = d.reserved||{};
+  const kinds = [['ipcon-modbus','ipcon-modbus (наш контроллер)'],['modbus-tcp','Modbus TCP (generic)'],['modbus-rtu','Modbus RTU (RS-485)'],['onvif','ONVIF (PTZ/snapshot)'],['dry','dry (демо, команды в журнал)'],['webhook','webhook (любой HTTP)']];
+  return '<div style="border-bottom:1px solid #26303f;padding-bottom:14px;margin-bottom:14px">'+
+    '<b style="font-size:14px">Устройство <span class="tag">'+id+'</span></b>'+
+    '<button class="st" onclick="devDel(\\''+id+'\\')" style="float:right">Удалить</button>'+
+    '<div class="fld" style="margin-top:8px"><label>Тип</label>'+
+    '<select data-path="devices.'+id+'.kind" style="width:220px">'+kinds.map(o=>'<option value="'+o[0]+'"'+(o[0]===(d.kind||'ipcon-modbus')?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>'+
+    '<div class="hint">Тип устройства: контроллер (Modbus), ONVIF-камера, dry (демо), webhook (любой HTTP). Рестарт: kpp + shadow.</div></div>'+
+    (isMb ?
+    '<div class="fld"><label>Адрес (IP / порт / unit)</label>'+
+    '<input type="text" data-path="devices.'+id+'.host" style="width:150px" value="'+_esc3(d.host||'')+'">'+
+    '<input type="number" data-path="devices.'+id+'.port" style="width:70px">'+
+    '<input type="number" data-path="devices.'+id+'.unit" style="width:60px" title="Modbus unit">'+
+    '<div class="hint">IP-адрес контроллера, порт Modbus (502), номер на шине (unit). Рестарт: kpp + shadow.</div></div>'+
+    '<div class="fld"><label>Параметры</label>'+
+    'опрос <input type="number" step="0.1" data-path="devices.'+id+'.poll_s" style="width:60px"> с '+
+    'импульс реле <input type="number" data-path="devices.'+id+'.pulse_ms" style="width:70px"> мс '+
+    'DI-входов <input type="number" data-path="devices.'+id+'.di_count" style="width:60px">'+
+    ' <label style="font-weight:400"><input type="checkbox" data-path="devices.'+id+'.enabled"> включён</label>'+
+    '<div class="hint">Интервал опроса датчиков, длительность импульса реле, количество DI-входов. Рестарт: kpp + shadow.</div></div>'
+    : '')+
+    '<div class="fld"><label>Reserved-каналы (автоматика заказчика — НЕ использовать)</label>'+
+    'DI <input type="text" data-path="devices.'+id+'.reserved.di" style="width:130px" placeholder="например 4, 5">'+
+    ' DO <input type="text" data-path="devices.'+id+'.reserved.do" style="width:130px" placeholder="например 4, 5">'+
+    ' прим. <input type="text" data-path="devices.'+id+'.reserved.note" style="width:210px" value="'+_esc3(res.note||'')+'">'+
+    '<div class="hint">Номера каналов через запятую. Попытка занять reserved-канал — валидатор отклонит с ошибкой. Рестарт: kpp + shadow.</div></div>'+
+    '</div>';
+}
+function _cpCardV3(id, c){
+  const cfg = _cfg||{};
+  const camOpts = '<option value="">— нет —</option>' + Object.keys(cfg.cameras||{}).map(k=>{
+    const cm = cfg.cameras[k]||{};
+    return '<option value="'+k+'"'+(k===(c.camera||'')?' selected':'')+'>'+k+' — '+(cm.label||'')+'</option>';
+  }).join('');
+  const kindOpts = [['entry','въезд'],['exit','выезд'],['parking','парковка'],['gate','пост/шлагбаум'],['custom','свой']].map(o=>'<option value="'+o[0]+'"'+(o[0]===(c.kind||'custom')?' selected':'')+'>'+o[1]+'</option>').join('');
+  const sRoles = [['before','датчик: перед шлагбаумом'],['after','датчик: после шлагбаума'],['extra','датчик: дополнительный']];
+  const aRoles = [['open','реле: открыть'],['close','реле: закрыть'],['extra','реле: дополнительный']];
+  const sRows = Object.entries(c.sensors||{}).map(([sid,s])=>_rowHtml('sensors',sid,s,sRoles)).join('');
+  const aRows = Object.entries(c.actuators||{}).map(([aid,a])=>_rowHtml('actuators',aid,a,aRoles)).join('');
+  const lg = c.logic||{};
+  const sel = (path, cur, opts) => { let h='<select data-path="'+path+'" style="width:280px">';
+    for(const o of opts) h+='<option value="'+o[0]+'"'+(o[0]===String(cur!=null?cur:o[0])?' selected':'')+'>'+o[1]+'</option>';
+    return h+'</select>'; };
+  return '<div style="border-bottom:1px solid #26303f;padding-bottom:14px;margin-bottom:14px">'+
+    '<b style="font-size:14px">Чекпоинт <span class="tag">'+id+'</span></b>'+
+    '<button class="st" onclick="cpDelCp(\\''+id+'\\')" style="float:right">Удалить чекпоинт</button>'+
+    '<div class="fld" style="margin-top:8px"><label>Название</label>'+
+    '<input type="text" data-path="checkpoints.'+id+'.label" style="width:240px" value="'+_esc3(c.label||'')+'">'+
+    '<div class="hint">Своё имя точки — в UI, журналах и отчётах. Hot: без рестарта.</div></div>'+
+    '<div class="fld"><label>Тип</label>'+
+    '<select data-path="checkpoints.'+id+'.kind" style="width:240px">'+kindOpts+'</select>'+
+    '<div class="hint">въезд/выезд — для парного учёта времени пребывания; парковка — зона стоянки; свой — любое правило. Рестарт: kpp.</div></div>'+
+    '<div class="fld"><label>Основная камера (номер)</label>'+
+    '<select data-path="checkpoints.'+id+'.camera" style="width:260px">'+camOpts+'</select>'+
+    '<div class="hint">Камера, с которой читается номер. Рестарт: kpp.</div></div>'+
+    '<div class="fld"><label>Датчики (фото-контур)</label>'+
+    sRows+
+    '<button class="st" onclick="cpAddRow(this, \\''+id+'\\', \\'sensors\\')">+ датчик</button>'+
+    '<div class="hint">Устройство + канал (DI) + роль (перед/после шлагбаума). Один канал — один чекпоинт; reserved-каналы — из секции «Устройства». Рестарт: kpp.</div></div>'+
+    '<div class="fld"><label>Актуаторы (реле / шлагбаум)</label>'+
+    aRows+
+    '<button class="st" onclick="cpAddRow(this, \\''+id+'\\', \\'actuators\\')">+ актуатор</button>'+
+    '<div class="hint">Устройство + канал (DO) + роль (открыть/закрыть). Один канал — один чекпоинт. Рестарт: kpp.</div></div>'+
+    '<div class="fld"><label>Когда машина пересекла линию:</label>'+
+    sel('checkpoints.'+id+'.logic.open_on', lg.open_on??'plate',
+        [['manual','только записать (шлагбаум не трогать)'],['plate','записать и открыть шлагбаум']])+
+    '<div class="hint">«Только записать» — решение за оператором (кнопка на панели). «Открыть шлагбаум» — при включённом авто-открытии ниже. Hot: без рестарта.</div></div>'+
+    '<div class="fld"><label>Разрешить авто-открытие шлагбаума</label>'+
+    '<label style="font-weight:400"><input type="checkbox" data-path="checkpoints.'+id+'.logic.auto_open"> разрешено</label>'+
+    '<div class="hint">Если выключено — шлагбаум не открывается автоматически ни при каких настройках. Hot: без рестарта.</div></div>'+
+    '<div class="fld"><label>Машина не доехала (датчик после не сработал):</label>'+
+    sel('checkpoints.'+id+'.logic.stray_after', lg.stray_after??'alarm',
+        [['alarm','уведомить (сигнал + журнал)'],['log','только в журнал'],['ignore','игнорировать']])+
+    '<div class="hint">Что делать, если датчик после шлагбаума не подтвердил проезд. Hot: без рестарта.</div></div>'+
+    '<div class="fld"><label>Интервал повторных срабатываний, с</label>'+
+    '<input type="number" data-path="checkpoints.'+id+'.logic.cooldown_s" style="width:80px" value="'+((lg.cooldown_s!=null)?lg.cooldown_s:5)+'">'+
+    '<div class="hint">Пауза после срабатывания, пока датчик не «успокоился» (защита от повторных). Hot: без рестарта.</div></div>'+
+    '<div class="fld"><label>Дополнительно: удержание, дубли, фото</label>'+
+    'макс. удержание <input type="number" data-path="checkpoints.'+id+'.logic.max_open_s" style="width:70px" value="'+((lg.max_open_s!=null)?lg.max_open_s:120)+'"> с '+
+    'фильтр дублей <input type="number" data-path="checkpoints.'+id+'.logic.dedupe_s" style="width:66px" value="'+((lg.dedupe_s!=null)?lg.dedupe_s:2)+'"> с '+
+    'действительность фото <input type="number" data-path="checkpoints.'+id+'.logic.capture_ttl_s" style="width:70px" value="'+((lg.capture_ttl_s!=null)?lg.capture_ttl_s:30)+'"> с'+
+    '<div class="hint">Удержание шлагбаума, повторные события с того же датчика, срок действия съёмки номера. Hot: без рестарта.</div></div>'+
+    '<div class="fld"><label>Выезд без заезда / въезд без номера</label>'+
+    'выезд без заезда: <select data-path="checkpoints.'+id+'.logic.exit_without_entry" style="width:150px">'+
+      '<option value="alarm"'+((lg.exit_without_entry??'alarm')==='alarm'?' selected':'')+'>уведомить</option>'+
+      '<option value="log"'+((lg.exit_without_entry??'alarm')==='log'?' selected':'')+'>только в журнал</option></select> '+
+    'въезд без номера: <select data-path="checkpoints.'+id+'.logic.entry_no_plate" style="width:150px">'+
+      '<option value="log"'+((lg.entry_no_plate??'log')==='log'?' selected':'')+'>только в журнал</option>'+
+      '<option value="alarm"'+((lg.entry_no_plate??'log')==='alarm'?' selected':'')+'>уведомить</option></select>'+
+    '<div class="hint">Инциденты: «машина выехала, не заезжая» и «на въезде номер не прочитан». Hot: без рестарта.</div></div>'+
+    '</div>';
+}
+function _camCardV3(id, c){
+  const cfg = _cfg||{};
+  const cr = (_cfgCreds||{})[id]||{};
+  const cpOpts = '<option value="">— нет —</option>' + Object.keys(cfg.checkpoints||{}).map(k=>'<option value="'+k+'"'+(k===(c.checkpoint||'')?' selected':'')+'>'+_cpLabel(k)+'</option>').join('');
+  const srcOpts = ['rtsp','http','onvif'].map(o=>'<option value="'+o+'"'+((c.source||'rtsp')===o?' selected':'')+'>'+o.toUpperCase()+'</option>').join('');
+  const roleCbs = ['main','overview','plate'].map(r=>
+    '<label style="font-weight:400;margin-right:10px"><input type="checkbox" data-roles="'+id+'" value="'+r+'"'+(((c.roles||['main']).includes(r))?' checked':'')+'> '+r+'</label>').join('');
+  return '<div style="border-bottom:1px solid #26303f;padding-bottom:14px;margin-bottom:14px">'+
+    '<b style="font-size:14px">Камера <span class="tag">'+id+'</span> <span class="tag">'+(c.source||'rtsp')+'</span>'+
+    (c.source==='onvif' ? ' <span class="tag" style="background:#1c3a2a;color:#7fd79a">URL из ONVIF</span>':'')+'</b>'+
+    '<button class="st" onclick="cpDelCam(\\''+id+'\\')" style="float:right">Удалить камеру</button>'+
+    '<div class="fld" style="margin-top:8px"><label>Название</label>'+
+    '<input type="text" data-path="cameras.'+id+'.label" style="width:220px" value="'+_esc3(c.label||'')+'">'+
+    '<div class="hint">Своё имя камеры — в UI и журналах. Рестарт: kpp.</div></div>'+
+    '<div class="fld"><label>Чекпоинт</label>'+
+    '<select data-path="cameras.'+id+'.checkpoint" style="width:260px">'+cpOpts+'</select>'+
+    '<div class="hint">К какой точке относится камера. Рестарт: kpp.</div></div>'+
+    '<div class="fld"><label>Роли</label>'+roleCbs+
+    '<div class="hint">main = основная (номер), overview = обзор, plate = только номер. Рестарт: kpp.</div></div>'+
+    '<div class="fld" style="margin-top:8px"><label>Источник кадров</label>'+
+    '<select data-path="cameras.'+id+'.source" style="width:110px" onchange="updUrlHint(\\''+id+'\\')">'+srcOpts+'</select>'+
+    '<div class="hint" id="urlhint-'+id+'">'+_urlHint(id)+'</div></div>'+
+    '<div class="fld"><label>URL</label>'+
+    '<input type="text" data-path="cameras.'+id+'.url" style="flex:1;min-width:260px" value="'+_esc3(c.url||'')+'">'+
+    '<div class="hint">Рестарт-значимо: kpp и shadow подхватят после перезапуска.</div></div>'+
+    '<div class="fld"><label>Ширина кадра, px / JPEG-качество</label>'+
+    '<input type="number" data-path="cameras.'+id+'.snap_width" style="width:80px" value="'+(c.snap_width||1280)+'"> '+
+    '<input type="number" data-path="cameras.'+id+'.quality" style="width:60px" value="'+(c.quality||80)+'">'+
+    '<div class="hint">Разрешение и сжатие снапов (норма: 1280 px, 80). Рестарт-значимо.</div></div>'+
+    '<div class="fld"><label>OSD-маска (таймкод / «Camera 01» в кадре)</label>'+
+    '<label style="font-weight:400"><input type="checkbox" data-path="cameras.'+id+'.osd_mask.enabled"> вкл</label> '+
+    'tl_w <input type="number" step="0.005" data-path="cameras.'+id+'.osd_mask.tl_w" style="width:62px" value="'+((c.osd_mask&&c.osd_mask.tl_w!=null)?c.osd_mask.tl_w:0.6)+'"> '+
+    'tl_h <input type="number" step="0.005" data-path="cameras.'+id+'.osd_mask.tl_h" style="width:62px" value="'+((c.osd_mask&&c.osd_mask.tl_h!=null)?c.osd_mask.tl_h:0.08)+'"> '+
+    'br_x <input type="number" step="0.005" data-path="cameras.'+id+'.osd_mask.br_x" style="width:62px" value="'+((c.osd_mask&&c.osd_mask.br_x!=null)?c.osd_mask.br_x:0.65)+'"> '+
+    'br_y <input type="number" step="0.005" data-path="cameras.'+id+'.osd_mask.br_y" style="width:62px" value="'+((c.osd_mask&&c.osd_mask.br_y!=null)?c.osd_mask.br_y:0.9)+'">'+
+    '<div class="hint">Закрашивает угол кадра, где камера пишет таймкод/подпись (мешает OCR). Доли 0.05–0.95. Hot: без рестарта.</div>'+
+    '<div class="osd-prev" data-cam="'+id+'" style="position:relative;height:64px;background:linear-gradient(#2a3140,#1a2029);border-radius:6px;overflow:hidden;margin-top:6px;max-width:520px">'+
+    '<div class="osd-tl" style="position:absolute;left:0;top:0;background:rgba(0,0,0,.92);border:1px solid #a33"></div>'+
+    '<div class="osd-br" style="position:absolute;left:0;top:0;background:rgba(0,0,0,.92);border:1px solid #a33"></div>'+
+    '<span style="position:absolute;left:4px;top:2px;font-size:10px;color:#f88">12.06.2026 01:23:45</span>'+
+    '<span style="position:absolute;right:4px;bottom:2px;font-size:10px;color:#f88">Camera 01</span>'+
+    '</div></div>'+
+    '<div class="fld"><label>Логин камеры (RTSP/ONVIF)</label>'+
+    '<input type="text" data-creduser="'+id+'" value="'+_esc3(cr.user||'')+'" style="width:170px">'+
+    '<div class="hint">Для подключения к потоку. Хранится только в rtsp-creds.txt (0600).</div></div>'+
+    '<div class="fld"><label>Пароль камеры (пусто = не менять)</label>'+
+    '<input type="password" data-credpass="'+id+'" placeholder="••••" style="width:170px" autocomplete="new-password">'+
+    '<div class="hint">Write-only: маской, в config.json/URL/логи не попадает. Применяется после перезапуска kpp и shadow.</div></div>'+
+    '<div class="fld"><label>ONVIF (поиск в сети, профили, RTSP-URL, PTZ)</label>'+
+    '<button class="st" onclick="anOnvifDiscover(\\''+id+'\\')" style="margin-right:6px">Найти камеры ONVIF</button>'+
+    '<input type="text" id="onvif-ip-'+id+'" placeholder="IP камеры (например 192.0.2.60)" style="width:220px">'+
+    '<button class="st" onclick="anOnvifProfiles(\\''+id+'\\')">Возможности + профили</button>'+
+    '<button class="open" id="onvif-add-'+id+'" onclick="anOnvifAdd(\\''+id+'\\')" disabled>Добавить в эту камеру</button>'+
+    '<div id="onvif-devs" class="hint" style="margin-top:6px"></div>'+
+    '<div id="onvif-prof-'+id+'" style="margin-top:6px;font-size:13px"></div>'+
+    '<div id="onvif-ptz-'+id+'" style="margin-top:6px"></div>'+
+    '<div id="onvif-msg-'+id+'" class="hint" style="margin-top:4px"></div>'+
+    '<div id="onvif-snapdiv-'+id+'" style="margin-top:6px;display:none"><img id="onvif-snap-'+id+'" style="max-width:320px;border-radius:6px" alt="snapshot"></div>'+
+    '<div class="hint">Найти камеры ONVIF — поиск по сети (read-only). «Возможности + профили» — спрашивает камеру (read-only). «Добавить» — возьмёт RTSP-URL из профиля и заполнит поля выше (нажмите «Сохранить»). PTZ — только после добавления, если у камеры есть PTZ; команды идут только по явному нажатию.</div>'+
+    '</div>'+
+    '</div>';
+}
+function renderCfgV3(cfg){
+  _cfg = cfg;
+  const cw = document.getElementById('cfg-cams-v3'); cw.innerHTML='';
+  for(const [id, c] of Object.entries(cfg.cameras||{})){
+    const d = document.createElement('div');
+    d.innerHTML = _camCardV3(id, c||{});
+    cw.appendChild(d);
+    for(const el of d.querySelectorAll('[data-path]')){
+      const v = getPath(cfg, el.dataset.path);
+      if(el.type==='checkbox') el.checked = !!v;
+      else if(el.tagName==='SELECT'){ if(v!=null) el.value = String(v); }
+      else if(Array.isArray(v)) el.value = v.join(', ');
+      else if(v!=null) el.value = v;
+      if(el.dataset.path.includes('osd_mask')) el.addEventListener('input', ()=>updateOsdPrev(id));
+    }
+    updateOsdPrev(id);
+  }
+  const cp = document.getElementById('cfg-cps'); cp.innerHTML='';
+  for(const [id, c] of Object.entries(cfg.checkpoints||{})){
+    const d = document.createElement('div');
+    d.id = 'cp-'+id;
+    d.innerHTML = _cpCardV3(id, c||{});
+    cp.appendChild(d);
+    for(const el of d.querySelectorAll('[data-path]')){
+      const v = getPath(cfg, el.dataset.path);
+      if(el.type==='checkbox') el.checked = !!v;
+      else if(el.tagName==='SELECT'){ if(v!=null) el.value = String(v); }
+      else if(Array.isArray(v)) el.value = v.join(', ');
+      else if(v!=null) el.value = v;
+    }
+  }
+  const dv = document.getElementById('cfg-devs'); dv.innerHTML='';
+  for(const [id, d2] of Object.entries(cfg.devices||{})){
+    const el2 = document.createElement('div');
+    el2.innerHTML = _devCardV3(id, d2||{});
+    dv.appendChild(el2);
+    for(const el of el2.querySelectorAll('[data-path]')){
+      const v = getPath(cfg, el.dataset.path);
+      if(el.type==='checkbox') el.checked = !!v;
+      else if(el.tagName==='SELECT'){ if(v!=null) el.value = String(v); }
+      else if(Array.isArray(v)) el.value = v.join(', ');
+      else if(v!=null) el.value = v;
+    }
+  }
+  const fc = document.getElementById('cfg-formats'); fc.innerHTML='';
+  const codes = String((cfg.anpr||{}).formats||'ru').split(',').map(s=>s.trim()).filter(Boolean);
+  for(const f of FMTS){
+    const l = document.createElement('label'); l.style.marginRight='8px';
+    const cb = document.createElement('input'); cb.type='checkbox'; cb.dataset.fmt=f;
+    cb.checked = codes.includes(f);
+    l.appendChild(cb); l.appendChild(document.createTextNode(' '+f+' ')); fc.appendChild(l);
+  }
+  // креды (логин — из маски, пароль — всегда пусто) — per-камера (cam id)
+  for(const name of Object.keys(cfg.cameras||{})){
+    const cr = (_cfgCreds||{})[name]||{};
+    const u = document.querySelector('[data-creduser="'+name+'"]');
+    const p = document.querySelector('[data-credpass="'+name+'"]');
+    if(u) u.value = cr.user||'';
+    if(p) p.value = '';
+  }
+  for(const el of document.querySelectorAll('#cfg-v3 [data-path]')){
+    if(el.closest('#cfg-cams-v3') || el.closest('#cfg-cps') || el.closest('#cfg-devs')) continue;
+    const v = getPath(cfg, el.dataset.path);
+    if(el.type==='checkbox') el.checked = !!v;
+    else if(el.tagName==='SELECT'){ if(v!=null) el.value = String(v); }
+    else if(Array.isArray(v)) el.value = v.join(', ');
+    else if(v!=null) el.value = v;
+  }
+}
+function cpAddCp(){
+  _cfg.checkpoints = _cfg.checkpoints||{};
+  const id = _nextId('cp', Object.keys(_cfg.checkpoints));
+  _cfg.checkpoints[id] = {id: id, label: 'Новый чекпоинт', kind: 'parking',
+    camera: Object.keys(_cfg.cameras||{})[0]||null, sensors: {}, actuators: {},
+    logic: {max_open_s: 120, dedupe_s: 2, capture_ttl_s: 30, auto_open: false,
+      cooldown_s: 5, open_on: 'plate', stray_after: 'alarm',
+      exit_without_entry: 'alarm', entry_no_plate: 'log'}};
+  renderCfgV3(_cfg);
+}
+function cpDelCp(id){
+  const c = ((_cfg.checkpoints)||{})[id]||{};
+  if(Object.keys(_cfg.checkpoints||{}).length <= 1){ alert('Нельзя удалить единственный чекпоинт'); return; }
+  const cams = Object.entries(_cfg.cameras||{}).filter(([k,v])=>v&&v.checkpoint===id).map(([k,v])=>(v.label||k));
+  const nS = Object.keys(c.sensors||{}).length, nA = Object.keys(c.actuators||{}).length;
+  const deps = [];
+  if(cams.length) deps.push('камер(ы): '+cams.join(', '));
+  if(nS) deps.push('датчиков: '+nS);
+  if(nA) deps.push('актуаторов: '+nA);
+  if(!confirm('Удалить чекпоинт «'+(c.label||id)+'»?\\n'+(deps.length?'Связано: '+deps.join('; ')+' — привязки будут удалены.':''))) return;
+  const rest = Object.keys(_cfg.checkpoints).filter(x=>x!==id);
+  delete _cfg.checkpoints[id];
+  for(const cm of Object.values(_cfg.cameras||{})) if(cm && cm.checkpoint===id) cm.checkpoint = rest[0]||null;
+  renderCfgV3(_cfg);
+}
+function cpAddCam(){
+  _cfg.cameras = _cfg.cameras||{};
+  const id = _nextId('cam', Object.keys(_cfg.cameras));
+  _cfg.cameras[id] = {label: 'Новая камера',
+    checkpoint: Object.keys(_cfg.checkpoints||{})[0]||null,
+    url: '', source: 'rtsp', snap_width: 1280, quality: 80,
+    osd_mask: {enabled: false, tl_w: 0.6, tl_h: 0.08, br_x: 0.65, br_y: 0.9},
+    roles: ['main']};
+  renderCfgV3(_cfg);
+}
+function cpDelCam(id){
+  const c = ((_cfg.cameras)||{})[id]||{};
+  const used = Object.values(_cfg.checkpoints||{}).filter(x=>x&&x.camera===id).map(x=>x.label||x.id);
+  const msg = used.length ? 'Чекпоинты используют эту камеру как основную: '+used.join(', ')+' (у них камера будет сброшена). ' : '';
+  if(!confirm('Удалить камеру «'+(c.label||id)+'»?\\n'+msg)) return;
+  delete _cfg.cameras[id];
+  for(const x of Object.values(_cfg.checkpoints||{})) if(x && x.camera===id) x.camera = null;
+  renderCfgV3(_cfg);
+}
+function devAdd(){
+  _cfg.devices = _cfg.devices||{};
+  const id = _nextId('dev', Object.keys(_cfg.devices));
+  _cfg.devices[id] = {kind: 'ipcon-modbus', host: '127.0.0.1', port: 502, unit: 1,
+    poll_s: 1, pulse_ms: 1000, di_count: 4, enabled: false,
+    reserved: {di: [], do: [], note: ''}};
+  renderCfgV3(_cfg);
+}
+function devDel(id){
+  const used = [];
+  for(const [cid, c] of Object.entries(_cfg.checkpoints||{})){
+    for(const k of ['sensors','actuators'])
+      for(const [rid, r] of Object.entries(c[k]||{}))
+        if(r && r.device===id) used.push(cid+'.'+rid);
+  }
+  const msg = used.length ? 'Используется: '+used.join(', ')+' — после удаления валидация чекпоинтов не пройдёт. ' : '';
+  if(!confirm('Удалить устройство «'+id+'»?\\n'+msg)) return;
+  delete _cfg.devices[id];
+  renderCfgV3(_cfg);
+}
+function cpAddRow(btn, cpId, kind){
+  const dev = Object.keys((_cfg.devices)||{})[0]||'con';
+  const row = document.createElement('div');
+  row.className = 'sensor-row'; row.dataset.row = kind;
+  row.style.cssText = 'display:flex;gap:6px;align-items:center;margin:4px 0;flex-wrap:wrap';
+  row.innerHTML = '<span style="width:30px;color:#7a8ba3">•</span>'+
+    '<select data-field="device" style="width:120px">'+_devOpts(dev)+'</select>'+
+    '<input type="number" data-field="channel" value="0" style="width:64px" title="номер канала устройства">'+
+    '<select data-field="role" style="width:240px">'+
+    (kind==='sensors'
+      ? '<option value="before">датчик: перед шлагбаумом</option><option value="after">датчик: после шлагбаума</option><option value="extra">датчик: дополнительный</option>'
+      : '<option value="open">реле: открыть</option><option value="close">реле: закрыть</option><option value="extra">реле: дополнительный</option>')+
+    '</select>'+
+    '<button class="st" onclick="cpDelRow(this)" title="Удалить строку">–</button>';
+  btn.parentNode.insertBefore(row, btn);
+}
+function cpDelRow(btn){ if(btn.closest('.sensor-row')) btn.closest('.sensor-row').remove(); }
+function _parseIntList(v){
+  return String(v||'').split(',').map(s=>s.trim()).filter(Boolean)
+    .map(Number).filter(x=>Number.isInteger(x)&&x>=0);
+}
+function collectCfgV3(){
+  const out = JSON.parse(JSON.stringify(_cfg||{}));
+  for(const el of document.querySelectorAll('#tab4 [data-path]')){
+    let v = val(el);
+    const orig = getPath(_cfg||{}, el.dataset.path);
+    if(orig === undefined && (v === '' || v === null || v === false)) continue;
+    if(typeof orig === 'number' && typeof v === 'string') v = v === '' ? null : Number(v);
+    if((el.dataset.path.endsWith('.camera') || el.dataset.path.endsWith('.checkpoint'))
+       && v === '') v = null;   // «— нет —»
+    if(el.dataset.path.endsWith('.reserved.di') || el.dataset.path.endsWith('.reserved.do')) v = _parseIntList(v);
+    if(Array.isArray(orig) && typeof v === 'string') v = _parseIntList(v);
+    setPath(out, el.dataset.path, v);
+  }
+  for(const cp of Object.keys(out.checkpoints||{})){
+    for(const kind of ['sensors','actuators']){
+      const rows = document.querySelectorAll('#cp-'+cp+' [data-row="'+kind+'"]');
+      const coll = {};
+      let n = 1;
+      for(const row of rows){
+        const dev = row.querySelector('[data-field="device"]').value;
+        const ch = parseInt(row.querySelector('[data-field="channel"]').value, 10);
+        const role = row.querySelector('[data-field="role"]').value;
+        coll[(kind[0])+n] = {device: dev, channel: Number.isNaN(ch)?null:ch, role: role};
+        n++;
+      }
+      out.checkpoints[cp][kind] = coll;
+    }
+  }
+  for(const cam of Object.keys(out.cameras||{})){
+    const cbs = document.querySelectorAll('input[data-roles="'+cam+'"]:checked');
+    if(cbs.length) out.cameras[cam].roles = [...cbs].map(c=>c.value);
+  }
+  const codes = [...document.querySelectorAll('#cfg-formats input:checked')].map(i=>i.dataset.fmt);
+  if(out.anpr) out.anpr.formats = codes.join(',');
+  return out;
+}
 function collectCfg(){
+  return (_cfg && _cfg.schema === 3) ? collectCfgV3() : collectCfgV2();
+}
+
+
+function collectCfgV2(){
   const out = JSON.parse(JSON.stringify(_cfg||{}));
   for(const el of document.querySelectorAll('#tab4 [data-path]')){
     let v = val(el);
@@ -1303,10 +1852,14 @@ async function loadCfg(){
 }
 function _credChanges(){
   const out = [];
-  for(const cam of ['entry','exit']){
-    const u = document.querySelector('[data-creduser="'+cam+'"]');
+  const seen = new Set();
+  // v2: entry/exit; v3: id камер (cam1…) — обходим все cred-поля в DOM
+  for(const u of document.querySelectorAll('[data-creduser]')){
+    const cam = u.dataset.creduser;
+    if(seen.has(cam)) continue;
+    seen.add(cam);
     const p = document.querySelector('[data-credpass="'+cam+'"]');
-    if(!u || !p) continue;
+    if(!p) continue;
     const u0 = ((_cfgCreds||{})[cam]||{}).user||'';
     if(u.value!==u0 || p.value) out.push({cam, user:u.value, password:p.value});
   }
@@ -1548,8 +2101,14 @@ def make_app(app: AppState) -> FastAPI:
         import re as _re
         from .creds import read_file, write_file
         from .onvif import OnvifCamera, OnvifError, strip_creds
-        if req.cam not in ("entry", "exit"):
-            raise HTTPException(400, "onvif.add: cam = entry|exit")
+        req_cam_orig = req.cam
+        if req.cam not in (app.current_config().get("cameras") or {}):
+            req.cam = app._resolve_cam(req.cam)   # 7.1b: v2-имя → v3-id
+            cams_now = app.current_config().get("cameras") or {}
+            if req.cam not in cams_now and \
+                    req_cam_orig not in ("entry", "exit"):
+                raise HTTPException(400, "onvif.add: cam — id камеры в config")
+            # v2-имя при пустых/чужих камерах — новая camN (создаётся ниже)
         user, pw = _onvif_creds(req.cam)
         cam_obj = OnvifCamera(req.ip, user=user, password=pw, port=req.port)
         try:
@@ -1567,7 +2126,19 @@ def make_app(app: AppState) -> FastAPI:
             except OSError:
                 raise HTTPException(500, "onvif.add: запись creds (OSError)")
         body = app.current_config()
+        cam_new = req.cam not in (body.get("cameras") or {})
         camsec = body.setdefault("cameras", {}).setdefault(req.cam, {})
+        if cam_new and req_cam_orig in ("entry", "exit"):
+            # новая камера из v2-имени — привязать к чекпоинту соответствующего
+            # kind (иначе v2-имя не резолвится в маппинге движка/кредов)
+            cps = body.get("checkpoints") or {}
+            target = next((cid for cid, c in cps.items()
+                           if isinstance(c, dict) and c.get("kind") == req_cam_orig),
+                          None)
+            if target is None and cps:
+                target = sorted(cps)[0]
+            if target:
+                camsec.setdefault("checkpoint", target)
         camsec["url"] = strip_creds(raw_uri)
         camsec["source"] = "onvif"
         camsec["onvif_profile"] = req.profile_token
@@ -1582,6 +2153,7 @@ def make_app(app: AppState) -> FastAPI:
     def onvif_ptz(req: OnvifPtzReq):
         """WRITE: PTZ только явным вызовом из UI. e2e — на mock-сервере."""
         from .onvif import OnvifCamera, OnvifError
+        req.cam = app._resolve_cam(req.cam)   # 7.1b: v2-имя → v3-id
         cfg = app.current_config()
         camsec = (cfg.get("cameras") or {}).get(req.cam) or {}
         ip = (camsec.get("onvif_ip") or "")
@@ -1612,6 +2184,7 @@ def make_app(app: AppState) -> FastAPI:
         """Read-only: GetSnapshotUri -> проксирование JPEG."""
         import urllib.request as _ur
         from .onvif import OnvifCamera, OnvifError
+        cam = app._resolve_cam(cam)   # 7.1b: v2-имя → v3-id
         cfg = app.current_config()
         camsec = (cfg.get("cameras") or {}).get(cam) or {}
         ip = camsec.get("onvif_ip") or ""

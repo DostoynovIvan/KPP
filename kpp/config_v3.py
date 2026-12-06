@@ -507,6 +507,7 @@ def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
         _validate_cameras(errors, cfg["cameras"])
         for name, c in cfg["cameras"].items():
             if isinstance(c, dict) and "checkpoint" in c and \
+                    c["checkpoint"] is not None and \
                     c["checkpoint"] not in (cfg.get("checkpoints") or {}):
                 _err(errors, f"cameras.{name}.checkpoint",
                      f"неизвестный чекпоинт "
@@ -528,6 +529,85 @@ def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
             continue        # в v3-форме — проверено выше по v3-правилам
         errors.append(e)
     return (not errors), errors
+
+
+def v3_creds_engine_keys(cfg3: dict) -> dict:
+    """cam id (v3) → v2-view имя (entry/exit) для движка: первая камера
+    чекпоинта (sorted). Только cp с kind entry/exit (остальные — 7.1b+)."""
+    out: dict = {}
+    for cam_id in sorted(cfg3.get("cameras") or {}):
+        c = cfg3["cameras"].get(cam_id)
+        vk = _ID_TO_V2_KEY.get(c.get("checkpoint")) if isinstance(c, dict) \
+            else None
+        if vk and vk not in out:
+            out[cam_id] = vk
+    return out
+
+
+def v2_creds_mapping(cfg2: dict) -> dict:
+    """Ключи rtsp-creds.txt v2 (entry/exit) → id камер v3 (cam1/cam2).
+
+    Позиционный маппинг (sorted v2-ключи камер) — как в migrate_v2_to_v3.
+    Только те ключи, что реально есть в cameras.
+    """
+    cams = cfg2.get("cameras") or {}
+    mapping: dict = {}
+    for i, k in enumerate(sorted(cams), start=1):
+        if k in ("entry", "exit"):  # только именованные креды; default-строка без префикса
+            mapping[k] = f"cam{i}"
+    return mapping
+
+
+def migrate_creds_file(path: str, mapping: dict) -> bool:
+    """Идемпотентный rename ключей rtsp-creds.txt (entry→cam1, exit→cam2).
+
+    Строка без префикса (default) — не трогается. Возвращает: было ли
+    переименование.
+    """
+    from .creds import read_file, write_file
+    if not os.path.exists(path) or not mapping:
+        return False
+    parsed = read_file(path)
+    renames = {old: new for old, new in mapping.items()
+               if old in parsed and new not in parsed}
+    if not renames:
+        return False
+    out: dict = {}
+    for k, v in parsed.items():
+        out[renames.get(k, k)] = v
+    write_file(path, out, backup=False)
+    return True
+
+
+def ensure_v3_file(path: str, creds_path: str | None = None,
+                   log: Callable = print) -> bool:
+    """Авто-миграция config-файла при старте (фаза 7.1b, решение заказчика):
+
+    schema < 3 → идемпотентный migrate_v2_to_v3 + бэкап .bak-v2 (создаётся
+    только при ПЕРВОЙ миграции — повторные запуски не затирают точку
+    отката) + rename ключей rtsp-creds.txt (entry/exit → cam1/cam2) +
+    лог-строка. schema == 3 → ничего (idempotency). Возвращает: была ли
+    миграция.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        log(f"config auto-migrate: файл не читается ({type(e).__name__}) — пропуск")
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("schema") == SCHEMA_V3:
+        return False
+    if cfg.get("schema") != SCHEMA_VERSION:
+        log(f"config auto-migrate: schema={cfg.get('schema')} (ожидалась 2) — пропуск")
+        return False
+    res = migrate_config_file(path, dry_run=False)
+    if creds_path:
+        migrate_creds_file(creds_path, v2_creds_mapping(cfg))
+    log(f"config auto-migrate: v2→v3 применено "
+        f"(бэкап: {res['backup']}, ключей изменено: {len(res['changed'])})")
+    return True
 
 
 # ------------------------------------------------------------------ файл/CLI
@@ -555,7 +635,11 @@ def migrate_config_file(path: str, dry_run: bool = False) -> dict:
         return result
     bak = f"{path}.bak-v2"
     import shutil
-    shutil.copy2(path, bak)
+    if os.path.exists(bak):
+        # точка отката = ПЕРВЫЙ v2-файл: повторные миграции её не затирают
+        pass
+    else:
+        shutil.copy2(path, bak)
     mode = os.stat(path).st_mode & 0o777 or 0o600
     tmp = f"{path}.tmp-v3"
     with open(tmp, "w", encoding="utf-8") as f:

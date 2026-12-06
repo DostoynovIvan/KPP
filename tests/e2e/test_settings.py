@@ -115,7 +115,9 @@ def test_get_masks_secrets(api_ctx, cfg_server):
                             headers={"Authorization": cfg_server["auth"]}).json()
     assert j["config"]["ui"]["pass"] == MASK
     assert j["config"]["repo"]["password"] == MASK
-    assert j["schema"] == 2
+    # фАЗА 7.1b: disk v3 → API v3-нативный (disk == api)
+    assert j["schema"] == 3
+    assert set(j["config"]["checkpoints"]) == {"cp1", "cp2"}
     assert j["restart_token"]
 
 
@@ -124,21 +126,21 @@ def test_post_invalid_400_disk_unchanged(api_ctx, cfg_server):
     before = _read_cfg(cfg_server["cfg_path"])
     got = api_ctx.request.get(base + "/api/config", headers=h).json()["config"]
 
-    # 1) hands-off: di_before=4
+    # 1) reserved-DI: cp1.s1.channel = 4 (reserved на dev-устройстве)
     bad = json.loads(json.dumps(got))
-    bad["checkpoints"]["entry"]["di_before"] = 4
+    bad["checkpoints"]["cp1"]["sensors"]["s1"]["channel"] = 4
     r = api_ctx.request.post(base + "/api/config", headers={**h, "Content-Type": "application/json"},
                          data=json.dumps(bad))
     assert r.status == 400, r.text()
-    # 2) hands-off: relay=4
+    # 2) reserved-DO: cp1.a1.channel = 4
     bad2 = json.loads(json.dumps(got))
-    bad2["checkpoints"]["exit"]["open_relay"] = 4
+    bad2["checkpoints"]["cp1"]["actuators"]["a1"]["channel"] = 4
     r = api_ctx.request.post(base + "/api/config", headers={**h, "Content-Type": "application/json"},
                          data=json.dumps(bad2))
     assert r.status == 400, r.text()
     # 3) пароль в rtsp-URL
     bad3 = json.loads(json.dumps(got))
-    bad3["cameras"]["entry"]["url"] = "rtsp://admin:SecretPass1@127.0.0.1:554/x"
+    bad3["cameras"]["cam1"]["url"] = "rtsp://admin:SecretPass1@127.0.0.1:554/x"
     r = api_ctx.request.post(base + "/api/config", headers={**h, "Content-Type": "application/json"},
                          data=json.dumps(bad3))
     assert r.status == 400, r.text()
@@ -152,15 +154,15 @@ def test_hot_apply_without_restart(api_ctx, cfg_server):
     app = cfg_server["app"]
     got = api_ctx.request.get(base + "/api/config", headers=h).json()["config"]
 
-    # hot: shadow.motion_thresh + checkpoints dedupe_s/auto_open
+    # hot: shadow.motion_thresh + checkpoints cp1.logic.dedupe_s (v3-путь)
     got["shadow"]["motion_thresh"] = 0.03
-    got["checkpoints"]["entry"]["dedupe_s"] = 42
+    got["checkpoints"]["cp1"]["logic"]["dedupe_s"] = 42
     r = api_ctx.request.post(base + "/api/config", headers={**h, "Content-Type": "application/json"},
                          data=json.dumps(got))
     assert r.status == 200, r.text()
     j = r.json()
     assert j["restart_required"] == []          # hot-секции — без рестарта
-    # поведение ЖИВОГО движка изменилось без рестарта
+    # поведение ЖИВОГО движка изменилось без рестарта (view: cp1→entry)
     assert app.engine.cfgs["entry"].dedupe_s == 42
     disk = _read_cfg(cfg_server["cfg_path"])
     assert disk["shadow"]["motion_thresh"] == 0.03
@@ -170,7 +172,7 @@ def test_hot_apply_without_restart(api_ctx, cfg_server):
 
     # restore
     got2 = api_ctx.request.get(base + "/api/config", headers=h).json()["config"]
-    got2["checkpoints"]["entry"]["dedupe_s"] = 2
+    got2["checkpoints"]["cp1"]["logic"]["dedupe_s"] = 2
     r = api_ctx.request.post(base + "/api/config", headers={**h, "Content-Type": "application/json"},
                          data=json.dumps(got2))
     assert r.status == 200
@@ -180,7 +182,8 @@ def test_restart_marks(api_ctx, cfg_server):
     base, h = _client(cfg_server["base_url"], cfg_server["auth"])
     got = api_ctx.request.get(base + "/api/config", headers=h).json()["config"]
 
-    got["modbus"]["host"] = "192.168.99.99"
+    # фАЗА 7.1b: modbus → devices.con (v3)
+    got["devices"]["con"]["host"] = "192.168.99.99"
     r = api_ctx.request.post(base + "/api/config", headers={**h, "Content-Type": "application/json"},
                          data=json.dumps(got))
     assert r.status == 200
@@ -195,7 +198,7 @@ def test_restart_marks(api_ctx, cfg_server):
 
     # restore
     got2 = api_ctx.request.get(base + "/api/config", headers=h).json()["config"]
-    got2["modbus"]["host"] = "127.0.0.1"
+    got2["devices"]["con"]["host"] = "127.0.0.1"
     got2["anpr"]["formats"] = "ru"
     r = api_ctx.request.post(base + "/api/config", headers={**h, "Content-Type": "application/json"},
                          data=json.dumps(got2))
@@ -263,11 +266,10 @@ def test_ui_settings_tab(page, cfg_server):
     assert tabs.count() == 6  # + «Аналитика» (фаза 5)
     page.locator(".tabs .tab").nth(4).click()
     page.wait_for_function(
-        "document.querySelector('input[data-path=\"modbus.host\"]') && "
-        "document.querySelector('input[data-path=\"modbus.host\"]').value !== ''",
+        "var el = document.querySelector('input[data-path=\"devices.con.host\"]'); el && el.value !== ''",
         timeout=8000)
-    # форма заполнена из API
-    assert page.locator('input[data-path="modbus.host"]').input_value() == "127.0.0.1"
+    # форма заполнена из API (v3-нативная форма)
+    assert page.locator('input[data-path="devices.con.host"]').input_value() == "127.0.0.1"
     # смена порога через форму -> hot-применение
     page.locator('input[data-path="shadow.motion_thresh"]').fill("0.045")
     page.locator('#tab4 button:has-text("Сохранить")').click()
@@ -278,8 +280,8 @@ def test_ui_settings_tab(page, cfg_server):
     assert "без рестарта" in msg
     disk = _read_cfg(cfg_server["cfg_path"])
     assert disk["shadow"]["motion_thresh"] == 0.045
-    # OSD-превью: есть зоны у камеры entry
-    assert page.locator('.osd-prev[data-cam="entry"] .osd-tl').count() == 1
+    # OSD-превью: есть зоны у камеры cam1 (v3-id)
+    assert page.locator('.osd-prev[data-cam="cam1"] .osd-tl').count() == 1
     # restore
     page.locator('input[data-path="shadow.motion_thresh"]').fill("0.012")
     page.locator('#tab4 button:has-text("Сохранить")').click()

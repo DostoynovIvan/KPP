@@ -56,19 +56,34 @@ def _build_cfgs(config: dict, auto_open_global: bool):
     return cfgs
 
 
-def build(config: dict, cfg_path: str | None = None):
+def build(config: dict, cfg_path: str | None = None,
+          auto_migrate: bool = True):
     from .cameras import HTTPSource, MockSource, RTSPSource
     from .db import FirebirdRepo, InMemoryRepo
     from .events import CPCfg, EventEngine
     from .plate import MockRecognizer
     from .relay import RelayManager
     from .webui import AppState, make_app
-    from .config_v3 import v3_to_v2_view
+    from .config_v3 import (SCHEMA_V3, ensure_v3_file, v3_creds_engine_keys,
+                            v3_to_v2_view)
 
-    # фАЗА 7.1a: config v3 на диске — движок/UI/API работают через
-    # lossless v2-view (UI станет v3-нативным в 7.1b)
+    # фАЗА 7.1b: авто-миграция при старте (решение заказчика): disk v2 →
+    # идемпотентный v3 + бэкап .bak-v2 (первый раз) + лог-строка.
+    # CLI --dry-run/--migrate/--restore остаётся для явного контроля/отката.
+    if cfg_path and auto_migrate and os.path.exists(cfg_path):
+        creds_file = os.path.join(os.path.dirname(cfg_path),
+                                  (config.get("rtsp_creds_file")
+                                   if isinstance(config, dict) else None) or
+                                  "rtsp-creds.txt")
+        if ensure_v3_file(cfg_path, creds_path=creds_file,
+                          log=lambda m: logging.getLogger("kpp").info(m)):
+            with open(cfg_path, encoding="utf-8") as f:
+                config = json.load(f)
+
+    # движок в переходном режиме работает через v2-view; UI/API — v3-нативные
     raw_config = config
-    config = v3_to_v2_view(config)
+    config = v3_to_v2_view(config) if config.get("schema") == SCHEMA_V3 \
+        else config
 
     logging.basicConfig(
         level=logging.INFO,
@@ -129,6 +144,11 @@ def build(config: dict, cfg_path: str | None = None):
     from .creds import creds_for, read_file as _creds_read
     _creds_parsed = _creds_read(os.path.join(os.path.dirname(__file__), "..",
                                              "rtsp-creds.txt"))
+    if raw_config.get("schema") == SCHEMA_V3:
+        # движок работает на v2-view-именах (entry/exit); в файле v3-ключи
+        # (cam1/cam2) — re-key (default-строка без префикса не трогается)
+        _rekey = v3_creds_engine_keys(raw_config)
+        _creds_parsed = {_rekey.get(k, k): v for k, v in _creds_parsed.items()}
     cams = {}
     for name, v in config.get("cameras", {}).items():
         name, url, width, quality = _cam_url_width_quality(
@@ -179,7 +199,7 @@ def build(config: dict, cfg_path: str | None = None):
                             di_device=di_device,
                             di_count=mb.get("di_count", 4),
                             media_dirs=media_dirs,
-                            cfg_path=cfg_path, config=config,
+                            cfg_path=cfg_path, config=raw_config,
                             raw_config=raw_config))
     app.di_poller = dip
     return app, ui, recognizer, repo

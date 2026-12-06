@@ -191,3 +191,79 @@ kpp/reports/kpp_all_2026-12-06_2359.{xlsx,csv} (gitignore).
 - WS-Discovery: камера отвечает на адрес отправителя → один сокет на
   send+recv в discover(); на jarvis multicast loopback не работает →
   unicast-пробы (targets) как основной локальный путь.
+
+
+## ФАЗА 7 — коммерциализация: v3-фундамент + UI v3-нативный (06.12.2026)
+
+Продукт — «полноценный комплекс» для любых КПП (не только наш): доменная
+модель **site → checkpoints(N) → cameras(N) + devices(N) (reserved-каналы)**,
+чекпоинт — первичная единица с `kind` (entry/exit/parking/gate/custom)
+как СВОЙСТВОМ, нейтральные id (cp1/cam1/dev1), редактируемые label.
+Дизайн: `.docs/design-commercial.md`.
+
+### 7.1a — фундамент v3 (коммиты f008593, 3998f12)
+- `kpp/config_v3.py`: схема v3, идемпотентная миграция v2→v3 (счётчик
+  бэкапов, `--dry-run`/`--restore` в CLI), v3-валидатор (hands-off →
+  reserved channels per-site, кросс-уникальность каналов по device,
+  правила камер/логики v2 сохранены), lossless view v3↔v2 (переходный
+  режим движка).
+- `main.build()`: v3-конфиг → v2-view для движка; `config_reload`:
+  schema-aware валидация. Unit: tests/test_config_v3.py.
+- БЕЗ live-переключения: live config.json остался v2.
+
+### 7.1b — UI v3-нативный + авто-миграция (этот коммит)
+- **UI «Настройки» v3-нативный** (view-адаптер из UI ушёл; disk == view ==
+  api при schema 3):
+  - Чекпоинты (N): карточки, добавить/удалить (confirm с перечислением
+    зависимостей), kind-свойство, label, основная камера, датчики/актуаторы
+    строками «устройство + канал + роль» (add/remove), логика проезда
+    (human-подписи, без жаргона).
+  - Камеры (N): чекпоинт-ссылка, roles, источник/URL (+human-ошибки),
+    ОСД-маска с превью, креды write-only на карточке, ONVIF-блок
+    (поиск/профили/RTSP-URL/PTZ) — как в фазе 6.
+  - Устройства (N): kind (ipcon-modbus/modbus-tcp/modbus-rtu/onvif/dry/
+    webhook), host/port/unit, параметры, reserved-каналы DI/DO (per-site;
+    попытка занять — human-ошибка с указанием `devices.<id>.reserved`).
+  - ANPR/Тень/Безопасность — passthrough на v3-пути.
+- **API**: GET/POST /api/config — v3-native при disk v3 (v3-валидатор;
+  v2-ветка живёт для disk v2). ONVIF/creds-эндпоинты принимают и v3-id
+  (cam1…), и v2-имена (entry/exit; новая первая камера из v2-имени —
+  camN с привязкой к cp нужного kind).
+- **Авто-миграция при старте** (решение заказчика): `ensure_v3_file` в
+  `main.build()` (auto_migrate=True по умолчанию): disk v2 → идемпотентный
+  v3 + бэкап `config.json.bak-v2` (точка отката — ПЕРВЫЙ v2-файл, повторные
+  миграции не затирают) + rename ключей rtsp-creds.txt (entry/exit →
+  cam1/cam2) + лог-строка. UI на v2-диске (сервер без миграции) — v2-форма
+  + banner «конфиг старой версии». Live-миграция = деплой + рестарт в
+  нерабочее время (отдельный шаг с заказчиком).
+- **E2E** (dev-сервер на v3): матрица всех полей v3-формы (disk==api,
+  hot/restart-маркировки, откат); add/remove checkpoint (parking) и camera;
+  reserved-DI/DO + кросс-уникальность — human-ошибки, диск не тронут;
+  devices-секция (add/remove); banner на v2-диске; ONVIF-поток (cam-
+  резолвинг v2-имён); creds write-only (per-камера cam1/cam2).
+- Скриншоты: `.docs/shots/settings_v3_{cameras,checkpoints,devices}.png`
+  (scripts/shot_settings_v3.py).
+
+### Приёмка 7.1b
+- `scripts/test_product.py --full` — **GREEN**: A+B 205, C e2e 40, D lpr 8,
+  E feed 1 (отчёт tests/report-2026-12-06_162042.txt).
+- node --check по evaluated-HTML — OK. Unit tests/test_config_v3.py — 24
+  (авто-миграция: бэкап/идемпотентность/лог/creds-rename/v3-noop/build).
+- Live-сервисы не тронуты (live — v2 до шага миграции с заказчиком);
+  anpr-pipeline/Firebird/anpr-feed — не тронуты.
+
+### Осталось в 7.1 (по plan §8)
+- 7.1c: Driver-абстракция (Modbus/ONVIF/Webhook) вместо хардкод-логики
+  актуаторов (design §4) + API-токены (design §5).
+- 7.1d: live-перевод v3 с заказчиком (окно простоя): деплой + рестарт
+  (авто-миграция подхватит), верификация камер/DI/шлагбаумов, откат =
+  `python3 -m kpp.config_v3 --restore` + рестарт.
+
+### Риск-заметки для live-шага (7.1d)
+- Live config v2 → v3: 12 ключей (сухие run-ы проверены: миграция
+  детерминированная; бэкап .bak-v2 + --restore).
+- rtsp-creds.txt: ключи entry/exit → cam1/cam2 (migrate_creds_file, 0600).
+- Engine на переходном v2-view: cp-состояние (сеансы) при рестарте
+  сбрасывается — как при любом рестарте.
+- ANPR .env (ANPR_PLATE_FORMATS/THRESHOLD) — пишется при save (без смены
+  значения — не трогается).

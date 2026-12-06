@@ -339,3 +339,145 @@ def test_migration_partial_cameras():
     # roundtrip для таких кейсов: cam1→view key по checkpoint (exit)
     back = migrate_v3_to_v2(c3)
     assert set(back["cameras"]) == {"exit"}
+
+
+# ------------------------------------------------------------------ 7.1b: авто-миграция при старте
+def test_auto_migrate_v2_first_run(tmp_path):
+    """Первый запуск на v2-диске: миграция + бэкап .bak-v2 + лог-строка."""
+    from kpp.config_v3 import ensure_v3_file
+    p = str(tmp_path / "config.json")
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(v2_cfg(), f, ensure_ascii=False)
+    logs: list[str] = []
+    did = ensure_v3_file(p, log=logs.append)
+    assert did is True
+    raw = json.load(open(p))
+    assert raw["schema"] == 3
+    assert set(raw["checkpoints"]) == {"cp1", "cp2"}
+    assert set(raw["cameras"]) == {"cam1", "cam2"}
+    assert raw["devices"]["con"]["kind"] == "ipcon-modbus"
+    # бэкап = ПЕРВЫЙ v2-файл (точка отката)
+    bak = f"{p}.bak-v2"
+    assert os.path.exists(bak)
+    bakcfg = json.load(open(bak))
+    assert bakcfg["schema"] == 2
+    assert set(bakcfg["checkpoints"]) == {"entry", "exit"}
+    # лог-строка (без значений)
+    assert any("auto-migrate" in l and "v2→v3" in l for l in logs), logs
+
+
+def test_auto_migrate_idempotent_backup_untouched(tmp_path):
+    """Повторный запуск: миграции нет, бэкап-откат НЕ затёрт."""
+    from kpp.config_v3 import ensure_v3_file
+    p = str(tmp_path / "config.json")
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(v2_cfg(), f, ensure_ascii=False)
+    ensure_v3_file(p, log=lambda *a: None)
+    bak = f"{p}.bak-v2"
+    first = open(bak, "rb").read()
+    # правим v3-файл (как будто оператор менял настройки)
+    raw = json.load(open(p))
+    raw["checkpoints"]["cp1"]["logic"]["max_open_s"] = 200
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(raw, f, ensure_ascii=False)
+    logs: list[str] = []
+    did = ensure_v3_file(p, log=logs.append)
+    assert did is False
+    assert open(bak, "rb").read() == first, "бэкап-откат затёрт!"
+    raw2 = json.load(open(p))
+    assert raw2["schema"] == 3
+    assert raw2["checkpoints"]["cp1"]["logic"]["max_open_s"] == 200
+    assert logs == [] or not any("v2→v3" in l for l in logs)
+
+
+def test_auto_migrate_v3_disk_noop(tmp_path):
+    """Диск уже v3 — миграции нет, бэкап не создаётся, файл не тронут."""
+    from kpp.config_v3 import ensure_v3_file
+    p = str(tmp_path / "config.json")
+    v3 = migrate_v2_to_v3(v2_cfg())
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(v3, f, ensure_ascii=False)
+    before = open(p, "rb").read()
+    logs: list[str] = []
+    did = ensure_v3_file(p, log=logs.append)
+    assert did is False
+    assert open(p, "rb").read() == before
+    assert not os.path.exists(f"{p}.bak-v2")
+    assert logs == []
+
+
+def test_auto_migrate_creds_rename(tmp_path):
+    """Креды: entry/exit → cam1/cam2 (write-only файл 0600)."""
+    from kpp.config_v3 import ensure_v3_file
+    d = tmp_path
+    p = str(d / "config.json")
+    cp = str(d / "rtsp-creds.txt")
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(v2_cfg(), f, ensure_ascii=False)
+    with open(cp, "w", encoding="utf-8") as f:
+        f.write("entry  userE:passE\nexit  userX:passX\n")
+    os.chmod(cp, 0o600)
+    ensure_v3_file(p, creds_path=cp, log=lambda *a: None)
+    ct = open(cp).read()
+    assert "cam1" in ct and "cam2" in ct, ct
+    assert "userE:passE" in ct and "userX:passX" in ct
+    assert "entry" not in ct and "exit" not in ct
+    assert (os.stat(cp).st_mode & 0o777) == 0o600
+
+
+def test_auto_migrate_bad_schema_skipped(tmp_path):
+    """schema != 2 и != 3 — не трогаем (чужой/сломанный файл)."""
+    from kpp.config_v3 import ensure_v3_file
+    p = str(tmp_path / "config.json")
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump({"schema": 99, "x": 1}, f)
+    before = open(p, "rb").read()
+    did = ensure_v3_file(p, log=lambda *a: None)
+    assert did is False
+    assert open(p, "rb").read() == before
+
+
+def test_build_auto_migrate(tmp_path):
+    """main.build: v2-файл → auto-migrate (auto_migrate=True);
+    auto_migrate=False — файл не тронут."""
+    from kpp.main import build
+
+    def mem_v2():
+        c = v2_cfg()
+        c["repo"] = {"backend": "memory"}
+        c["ui"] = {"host": "127.0.0.1", "port": 5901, "user": "u",
+                   "pass": "u-pass-12345"}
+        return c
+
+    p = str(tmp_path / "config.json")
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(v2_cfg(), f, ensure_ascii=False)
+    # 1) без авто-миграции — файл остаётся v2
+    build(mem_v2(), cfg_path=p, auto_migrate=False)
+    assert json.load(open(p))["schema"] == 2
+    # 2) с авто-миграцией — файл v3 + бэкап
+    app, *_ = build(mem_v2(), cfg_path=p, auto_migrate=True)
+    assert json.load(open(p))["schema"] == 3
+    assert os.path.exists(f"{p}.bak-v2")
+    assert app.state.app._disk_schema == 3
+    # UI держит RAW v3 (disk == api == view): current_config() — v3-форма
+    got = app.state.app.current_config()
+    assert got["schema"] == 3
+    assert set(got["checkpoints"]) == {"cp1", "cp2"}
+
+
+# ------------------------------------------------------------------ 7.1b: доп. валидатор
+def test_validator_camera_checkpoint_null_ok():
+    """7.1b: камера без чекпоинта (checkpoint=None) допустима
+    (временное состояние после onvif.add / add-камеры)."""
+    c = migrate_v2_to_v3(v2_cfg())
+    c["cameras"]["cam3"] = {"url": "rtsp://@10.0.0.9:554/x",
+                            "source": "rtsp", "checkpoint": None,
+                            "label": "новенькая"}
+    ok, errors = validate_config_v3(c)
+    assert ok, errors
+    # а неизвестный чекпоинт — нет
+    c["cameras"]["cam3"]["checkpoint"] = "cp99"
+    ok, errors = validate_config_v3(c)
+    assert not ok
+    assert any("checkpoint" in e for e in errors)
