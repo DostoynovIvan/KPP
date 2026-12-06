@@ -316,6 +316,13 @@ def test_creds_ui_writeonly(page2, srv):
         timeout=8000)
     creds_path = os.path.join(os.path.dirname(srv["cfg_path"]), "..",
                               "rtsp-creds.txt")
+    # фАЗА 7 quick-fix: логин/пароль — прямо на карточке камеры, отдельного
+    # блока «креды по умолчанию» внизу страницы больше нет
+    assert page2.evaluate(
+        "document.querySelector('#cred-default-user') === null && "
+        "document.querySelector('#cred-default-pass') === null && "
+        "document.querySelector('input[data-creduser=entry]').closest('#cfg-cams') !== null && "
+        "document.querySelector('input[data-credpass=exit]').closest('#cfg-cams') !== null")
     secret = "MatrixPass1"
     page2.locator('input[data-creduser="entry"]').fill("matrixuser")
     page2.locator('input[data-credpass="entry"]').fill(secret)

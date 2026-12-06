@@ -613,14 +613,8 @@ HTML = """<!doctype html>
 
 <div class="card" style="margin-top:14px">
   <h3 style="margin:0 0 4px">1. Камеры — источник кадров, креды, ONVIF</h3>
+  <div class="hint" style="margin-bottom:10px">Логин/пароль каждой камеры задаются на её карточке ниже. Хранятся ТОЛЬКО в файле rtsp-creds.txt (0600, вне git): не в config.json, не в URL, не в логах. Применяются после перезапуска kpp и shadow.</div>
   <div id="cfg-cams"></div>
-  <div style="border-top:1px solid #26303f;padding-top:10px;margin-top:10px">
-    <div class="fld"><label>Креды RTSP по умолчанию (если у камеры нет своей строки)</label>
-      <input type="text" id="cred-default-user" style="width:160px" placeholder="логин">
-      <input type="password" id="cred-default-pass" placeholder="•••• (пусто = не менять)" style="width:210px" autocomplete="new-password">
-      <div class="hint">Хранятся ТОЛЬКО в файле rtsp-creds.txt (0600, вне git): не в config.json, не в URL, не в логах. Применяются после перезапуска kpp и shadow.</div>
-    </div>
-  </div>
 </div>
 
 <div class="card" style="margin-top:14px">
@@ -1259,10 +1253,6 @@ function renderCfg(cfg){
     if(u) u.value = cr.user||'';
     if(p) p.value = '';
   }
-  const du = document.getElementById('cred-default-user');
-  const dp = document.getElementById('cred-default-pass');
-  if(du) du.value = ((_cfgCreds||{})['__default__']||{}).user||'';
-  if(dp) dp.value = '';
   for(const el of document.querySelectorAll('#tab4 [data-path]')){
     if(el.closest('#cfg-cams') || el.closest('#cfg-logic')) continue;
     const v = getPath(cfg, el.dataset.path);
@@ -1301,11 +1291,6 @@ function _credChanges(){
     const u0 = ((_cfgCreds||{})[cam]||{}).user||'';
     if(u.value!==u0 || p.value) out.push({cam, user:u.value, password:p.value});
   }
-  const du = document.getElementById('cred-default-user');
-  const dp = document.getElementById('cred-default-pass');
-  const d0 = ((_cfgCreds||{})['__default__']||{}).user||'';
-  if(du && dp && (du.value!==d0 || dp.value))
-    out.push({cam:'__default__', user:du.value, password:dp.value});
   return out;
 }
 async function saveCfg(){
