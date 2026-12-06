@@ -67,6 +67,9 @@ def kpp_server():
 
     port = _free_port()
     cfg = dev_config(port)
+    # фАЗА 7.1a: dev-сервер e2e — на config v3 (UI работает через v2-view)
+    from kpp.config_v3 import migrate_v2_to_v3
+    cfg = migrate_v2_to_v3(cfg)
     # config на диске (0600, tmp) — /api/config POST работает как в live
     cfg_dir = tempfile.mkdtemp(prefix="kpp-e2e-")
     cfg_path = os.path.join(cfg_dir, "config.json")

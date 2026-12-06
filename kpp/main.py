@@ -63,6 +63,12 @@ def build(config: dict, cfg_path: str | None = None):
     from .plate import MockRecognizer
     from .relay import RelayManager
     from .webui import AppState, make_app
+    from .config_v3 import v3_to_v2_view
+
+    # фАЗА 7.1a: config v3 на диске — движок/UI/API работают через
+    # lossless v2-view (UI станет v3-нативным в 7.1b)
+    raw_config = config
+    config = v3_to_v2_view(config)
 
     logging.basicConfig(
         level=logging.INFO,
@@ -173,7 +179,8 @@ def build(config: dict, cfg_path: str | None = None):
                             di_device=di_device,
                             di_count=mb.get("di_count", 4),
                             media_dirs=media_dirs,
-                            cfg_path=cfg_path, config=config))
+                            cfg_path=cfg_path, config=config,
+                            raw_config=raw_config))
     app.di_poller = dip
     return app, ui, recognizer, repo
 

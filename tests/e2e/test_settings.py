@@ -45,8 +45,9 @@ def _read_cfg(path: str) -> dict:
 
 @pytest.fixture(scope="module")
 def cfg_server(tmp_path_factory):
-    """kpp-сервер (dev) + config v2 в tmp-файле + ConfigWatcher (0.3 c)."""
+    """kpp-сервер (dev) + config v3 в tmp-файле (7.1a) + ConfigWatcher (0.3 c)."""
     from kpp.config_reload import ConfigWatcher
+    from kpp.config_v3 import migrate_v2_to_v3
     from kpp.main import build
     import uvicorn
 
@@ -59,6 +60,7 @@ def cfg_server(tmp_path_factory):
                                 "osd_mask": {"enabled": True, "tl_w": 0.62,
                                              "tl_h": 0.085, "br_x": 0.65,
                                              "br_y": 0.915}}}
+    cfg = migrate_v2_to_v3(cfg)
     p = tmp_path_factory.mktemp("cfg") / "config.json"
     p.write_text(json.dumps(cfg, ensure_ascii=False, indent=1))
     os.chmod(p, 0o600)
@@ -162,7 +164,7 @@ def test_hot_apply_without_restart(api_ctx, cfg_server):
     assert app.engine.cfgs["entry"].dedupe_s == 42
     disk = _read_cfg(cfg_server["cfg_path"])
     assert disk["shadow"]["motion_thresh"] == 0.03
-    assert disk["checkpoints"]["entry"]["dedupe_s"] == 42
+    assert disk["checkpoints"]["cp1"]["logic"]["dedupe_s"] == 42
     # сервис жив и отвечает
     assert api_ctx.request.get(base + "/api/state", headers=h).status == 200
 
@@ -218,21 +220,29 @@ def test_external_invalid_alert_keeps_old(api_ctx, cfg_server):
     app, path = cfg_server["app"], cfg_server["cfg_path"]
     old_dedupe = app.engine.cfgs["entry"].dedupe_s
     bad = _read_cfg(path)
-    bad["checkpoints"]["entry"]["di_before"] = 9
+    if bad["schema"] == 3:
+        bad["checkpoints"]["cp1"]["sensors"]["s1"]["channel"] = 9
+        needle = "sensors"
+    else:
+        bad["checkpoints"]["entry"]["di_before"] = 9
+        needle = "di_before"
     open(path, "w").write(json.dumps(bad, ensure_ascii=False))
     t0 = time.time()
     while time.time() - t0 < 10:
         if app.watcher.last_error:
             break
         time.sleep(0.1)
-    assert app.watcher.last_error and "di_before" in app.watcher.last_error["reason"]
+    assert app.watcher.last_error and needle in app.watcher.last_error["reason"]
     kinds = [e.kind for e in app.repo.recent_events(20)]
     assert "cfg_reload_error" in kinds
     assert app.engine.cfgs["entry"].dedupe_s == old_dedupe  # старые значения
 
     # восстановление -> hot-применение (секреты из GET-вида НЕ пишем на диск)
     good = _read_cfg(path)
-    good["checkpoints"]["entry"]["di_before"] = 0
+    if good["schema"] == 3:
+        good["checkpoints"]["cp1"]["sensors"]["s1"]["channel"] = 0
+    else:
+        good["checkpoints"]["entry"]["di_before"] = 0
     open(path, "w").write(json.dumps(good, ensure_ascii=False))
     t0 = time.time()
     while time.time() - t0 < 10 and app.watcher.last_error:

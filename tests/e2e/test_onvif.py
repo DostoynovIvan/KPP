@@ -43,6 +43,9 @@ def srv(tmp_path_factory):
     port = _free_port()
     cfg = dev_config(port)
     cfg["cameras"] = {}
+    # фАЗА 7.1a: dev-сервер e2e — на config v3 (UI — через v2-view)
+    from kpp.config_v3 import migrate_v2_to_v3
+    cfg = migrate_v2_to_v3(cfg)
     cfg_dir = tmp_path_factory.mktemp("onvif")
     cfg_path = str(cfg_dir / "config.json")
     with open(cfg_path, "w", encoding="utf-8") as f:
@@ -139,7 +142,7 @@ def test_add_from_onvif_strips_creds(ctx, srv):
     assert j["url"].startswith("rtsp://@127.0.0.1:")
     # config.json: source=onvif, url БЕЗ кредов, ip+профиль сохранены
     disk = json.load(open(srv["cfg_path"]))
-    cam = disk["cameras"]["entry"]
+    cam = disk["cameras"]["cam1"]
     assert cam["source"] == "onvif"
     assert cam["onvif_ip"] == "127.0.0.1"
     assert cam["onvif_profile"] == "Profile1"

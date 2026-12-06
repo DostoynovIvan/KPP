@@ -14,6 +14,7 @@ import time
 from typing import Callable, Optional
 
 from .config_schema import validate_config
+from .config_v3 import SCHEMA_V3, validate_config_v3, v3_to_v2_view
 
 
 class ConfigWatcher(threading.Thread):
@@ -69,18 +70,26 @@ class ConfigWatcher(threading.Thread):
         except Exception as e:  # noqa: BLE001
             self._fail(f"config: {type(e).__name__} (файл не читается/не JSON)")
             return
-        ok, errors = validate_config(cfg)
+        ok, errors = self._validate(cfg)
         if not ok:
             self._fail("; ".join(errors[:5]))
             return
         try:
-            self.on_reload(cfg)
+            # фАЗА 7.1a: v3 на диске — движок/UI работают через v2-view
+            self.on_reload(v3_to_v2_view(cfg)
+                           if cfg.get("schema") == SCHEMA_V3 else cfg)
         except Exception as e:  # noqa: BLE001
             self._fail(f"on_reload: {type(e).__name__} (старые значения)")
             return
         self.last_ok = time.time()
         self.last_error = None
         self.log("config reload: применён")
+
+    @staticmethod
+    def _validate(cfg: dict) -> tuple[bool, list]:
+        if isinstance(cfg, dict) and cfg.get("schema") == SCHEMA_V3:
+            return validate_config_v3(cfg)
+        return validate_config(cfg)
 
     def _fail(self, reason: str):
         self.log(f"config reload: НЕ ПРИМЕНЁН — {reason}")

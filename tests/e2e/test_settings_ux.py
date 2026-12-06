@@ -31,6 +31,16 @@ SKIP_TEXT = {"cameras.entry.url", "cameras.exit.url", "modbus.host",
              "cameras.entry.source", "cameras.exit.source"}
 
 
+def _disk_view(raw: dict) -> dict:
+    """фАЗА 7.1a: config на диске — v3; UI-контракт — v2-view.
+
+    Значения проверяем через lossless v3→v2-view (то, что видит движок
+    и UI); схема v3 на диске закреплена test_disk_schema_v3.
+    """
+    from kpp.config_v3 import v3_to_v2_view
+    return v3_to_v2_view(raw)
+
+
 def _free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -55,6 +65,9 @@ def srv(tmp_path_factory):
         "exit": {"url": "rtsp://@127.0.0.1:554/exit", "source": "rtsp",
                  "snap_width": 640, "quality": 80, "osd_mask": {"enabled": False}},
     }
+    # фАЗА 7.1a: dev-сервер e2e — на config v3 (UI — через v2-view)
+    from kpp.config_v3 import migrate_v2_to_v3
+    cfg = migrate_v2_to_v3(cfg)
     cfg_dir = tmp_path_factory.mktemp("ux")
     cfg_path = str(cfg_dir / "config.json")
     with open(cfg_path, "w", encoding="utf-8") as f:
@@ -164,7 +177,7 @@ def test_matrix_all_fields(page2, srv):
         path = f["path"]
         if path in SKIP_TEXT:
             continue
-        before_cfg = json.load(open(srv["cfg_path"]))
+        before_cfg = _disk_view(json.load(open(srv["cfg_path"])))
         m = re.match(r"^checkpoints\.(entry|exit)\.(di_before|di_after|"
                      r"open_relay|close_relay)$", path)
         if m:
@@ -180,7 +193,7 @@ def test_matrix_all_fields(page2, srv):
             loc1.select_option(v2)
             loc2.select_option(v1)
             msg = _save_cfg(page2)
-            disk = json.load(open(srv["cfg_path"]))
+            disk = _disk_view(json.load(open(srv["cfg_path"])))
             if (str(disk["checkpoints"][cp][role]) != v2 or
                     str(disk["checkpoints"][other][role]) != v1):
                 failures.append(f"{path}: swap не применён: {disk['checkpoints']}")
@@ -225,7 +238,7 @@ def test_matrix_all_fields(page2, srv):
                 skipped_no_valid += 1
                 continue
             new = alt
-        disk = json.load(open(srv["cfg_path"]))
+        disk = _disk_view(json.load(open(srv["cfg_path"])))
         api = page2.context.request.get(base + "/api/config",
                                         headers=H).json()["config"]
         # 1) значение на диске и в API
@@ -288,7 +301,7 @@ def test_url_source_human_error_and_hint(page2, srv):
     assert "http" in msg and "rtsp" in msg, msg
     assert "MJPEG" in msg, "нет указания формата в ошибке"
     # диск не изменился
-    disk = json.load(open(srv["cfg_path"]))
+    disk = _disk_view(json.load(open(srv["cfg_path"])))
     assert disk["cameras"]["entry"]["source"] == "rtsp"
     # откат source
     page2.locator('select[data-path="cameras.entry.source"]').select_option("rtsp")
@@ -299,7 +312,7 @@ def test_url_source_human_error_and_hint(page2, srv):
     msg = _save_cfg(page2)
     assert "SecretPass99" not in msg
     assert "парол" in msg.lower(), msg
-    disk = json.load(open(srv["cfg_path"]))
+    disk = _disk_view(json.load(open(srv["cfg_path"])))
     assert disk["cameras"]["entry"]["url"] == "rtsp://@127.0.0.1:554/entry"
     page2.locator('input[data-path="cameras.entry.url"]').fill(
         "rtsp://@127.0.0.1:554/entry")
@@ -384,3 +397,39 @@ def test_logic_svg_and_human_labels(page2, srv):
         'select[data-path="checkpoints.entry.di_before"]',
         "el => Array.from(el.options).map(o => o.value)")
     assert opts == ["0", "1", "2", "3"]
+
+
+def test_disk_schema_v3(page2, srv):
+    """фАЗА 7.1a: dev-сервер — disk v3, UI/API — v2-view (lossless)."""
+    base, auth = srv["base_url"], srv["auth"]
+    H = {"Authorization": auth}
+    raw = json.load(open(srv["cfg_path"]))
+    assert raw["schema"] == 3
+    assert set(raw["checkpoints"]) == {"cp1", "cp2"}
+    assert set(raw["cameras"]) == {"cam1", "cam2"}
+    assert raw["devices"]["con"]["reserved"]["di"] == [4, 5]
+    view = _disk_view(raw)
+    assert view["schema"] == 2
+    assert set(view["checkpoints"]) == {"entry", "exit"}
+    # GET /api/config: config в v2-форме, disk_schema=3
+    g = page2.context.request.get(base + "/api/config", headers=H).json()
+    assert g["disk_schema"] == 3
+    assert g["config"]["schema"] == 2
+    assert set(g["config"]["checkpoints"]) == {"entry", "exit"}
+    # POST (v2-view из UI) → на диске остаётся валидный v3
+    body = dict(g["config"])
+    body["shadow"] = dict(body["shadow"])
+    body["shadow"]["motion_thresh"] = 0.013
+    r = page2.context.request.post(base + "/api/config",
+                                   headers={**H, "Content-Type": "application/json"},
+                                   data=json.dumps(body))
+    assert r.ok, r.text()
+    raw2 = json.load(open(srv["cfg_path"]))
+    assert raw2["schema"] == 3
+    assert raw2["checkpoints"]["cp1"]["logic"]["max_open_s"] == 120
+    # откат
+    body["shadow"]["motion_thresh"] = 0.012
+    r = page2.context.request.post(base + "/api/config",
+                                   headers={**H, "Content-Type": "application/json"},
+                                   data=json.dumps(body))
+    assert r.ok, r.text()

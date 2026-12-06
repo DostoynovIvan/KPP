@@ -70,7 +70,8 @@ class AppState:
                  user: str, password: str, dry_run: bool,
                  di_device=None, di_count: int = 4,
                  media_dirs: Optional[list[str]] = None,
-                 cfg_path: Optional[str] = None, config: Optional[dict] = None):
+                 cfg_path: Optional[str] = None, config: Optional[dict] = None,
+        raw_config: Optional[dict] = None):
         self.engine = engine
         self.repo = repo
         self.cams = cams
@@ -88,6 +89,11 @@ class AppState:
         self.di_poller = None          # DIPoller (ставит main.py; hot-rebuild)
         self.restart_token = uuid.uuid4().hex
         self.last_save = None          # {ts, actor, paths}
+        # фАЗА 7.1a: диск может быть v3 — UI/API работают через v2-view
+        # (self._cfg); raw v3 храним для merge при POST /api/config
+        self._disk_schema = (raw_config or config or {}).get("schema", 2)
+        self._raw_v3 = (json.loads(json.dumps(raw_config))
+                        if self._disk_schema == 3 else None)
 
     # ------------------------------------------------------------- config API
     def current_config(self) -> dict:
@@ -170,6 +176,7 @@ class AppState:
         return {
             "config": out,
             "schema": cfg.get("schema"),
+            "disk_schema": self._disk_schema,
             "creds": self.creds_view(),
             "mtime": st.st_mtime if st else None,
             "restart_token": self.restart_token,
@@ -288,6 +295,18 @@ class AppState:
         ok, errors = validate_config(body)
         if not ok:
             return False, errors, {}   # диск НЕ изменялся
+        # фАЗА 7.1a: v2-view из UI слияем в v3-конфиг на диске
+        write_body = body
+        if self._disk_schema == 3 and self._raw_v3 is not None:
+            from .config_v3 import validate_config_v3, view_to_v3
+            merged = view_to_v3(body, self._raw_v3)
+            ok3, errors3 = validate_config_v3(merged)
+            if not ok3:
+                return False, errors3, {}   # диск НЕ изменялся
+            self._raw_v3 = json.loads(json.dumps(merged))
+            write_body = merged
+            # body (v2-view) остаётся для reload/аудита/классификации —
+            # движок в переходном режиме работает через v2-форму
         if not self.cfg_path:
             return False, ["config: путь не задан (cfg_path)"], {}
         old_disk = self.current_config()
@@ -300,7 +319,7 @@ class AppState:
             mode = os.stat(self.cfg_path).st_mode if os.path.exists(self.cfg_path) else 0o600
             tmp = f"{self.cfg_path}.tmp-{ts}"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(body, f, ensure_ascii=False, indent=1)
+                json.dump(write_body, f, ensure_ascii=False, indent=1)
                 f.write("\n")
             os.chmod(tmp, mode & 0o777 or 0o600)
             os.replace(tmp, self.cfg_path)
