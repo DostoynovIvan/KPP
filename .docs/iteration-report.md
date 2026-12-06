@@ -252,12 +252,69 @@ kpp/reports/kpp_all_2026-12-06_2359.{xlsx,csv} (gitignore).
 - Live-сервисы не тронуты (live — v2 до шага миграции с заказчиком);
   anpr-pipeline/Firebird/anpr-feed — не тронуты.
 
+### Приёмка 7.1c
+- `scripts/test_product.py --full` — **GREEN**: A+B 235, C e2e 48, D lpr 8,
+  E feed 1 (отчёт tests/report-2026-12-06_170244.txt). Включает 30 unit-
+  тестов driver-слоя + 8 e2e (dry-актуатор сквозной, webhook-mock,
+  plugins check CLI, UI kind из реестра).
+- node --check по evaluated-HTML — OK. test_relay_modbus.py — без изменений
+  (legacy device= — 1-в-1).
+- Скрин: .docs/shots/settings_v3_devices_drivers{,_webhook}.png
+  (scripts/shot_devices_drivers.py).
+- Live-сервисы не тронуты (live v2 → ipcon-modbus-драйвер по текущему
+  маппингу; pyserial установлен только в dev-окружении для тестов).
+
 ### Осталось в 7.1 (по plan §8)
-- 7.1c: Driver-абстракция (Modbus/ONVIF/Webhook) вместо хардкод-логики
-  актуаторов (design §4) + API-токены (design §5).
+- 7.1c: Driver-абстракция — **сделано (этот раздел ниже)**; API-токены
+  (design §5) — ещё не сделаны (осталось в 7.1).
 - 7.1d: live-перевод v3 с заказчиком (окно простоя): деплой + рестарт
   (авто-миграция подхватит), верификация камер/DI/шлагбаумов, откат =
   `python3 -m kpp.config_v3 --restore` + рестарт.
+
+### 7.1c — Driver-абстракция (этот коммит)
+Слой актуаторов (design §2): один интерфейс open/close/state/health +
+read_di/onvif; встроенные + плагины; ошибки изолированы (сломанный
+плагин/драйвер не роняет сервис).
+
+- **kpp/drivers.py** (новый): Driver + DriverError + @driver-реестр
+  (manifest: kind/name/params-схема для UI) + build_driver (неизвестный
+  kind → human-ошибка со списком доступных).
+- **Встроенные**: `ipcon-modbus` (текущая IP CON-логика 1-в-1: FC5
+  COIL, импульс ON→OFF pulse_ms, FC2 DI — те же регистры/тайминги),
+  `dry` (state в памяти — тесты/новые инсталляции), `webhook`
+  (POST {actuator,action,channel,ts} + X-KPP-Key, таймаут, human-ошибка
+  недоставки), `onvif` (PTZ goto-preset/home + snapshot через kpp/onvif),
+  `modbus-rtu` (RTU-кадры unit+PDU+CRC16 по RS-485; pyserial LAZY:
+  ошибка «нет pyserial» — при выборе драйвера, не при старте).
+- **kpp/relay.py**: RelayManager — через driver (legacy `device=` оборачивается
+  во внутренний pulse-драйвер — старые unit-тесты без изменений);
+  command() получает action=open|close; whitelist/аудит — как раньше.
+- **kpp/main.py**: discovery плагинов ДО миграции/валидации; выбор
+  устройства из v3 devices (первое «актуаторное») с fallback на v2
+  modbus-секцию (live v2 → ipcon-modbus, 1-в-1); DriverError при init —
+  лог + актуаторы off, сервис стартует; DIPoller — через драйвер
+  (read_bits); /api/actuator (kind/health/state по каналам).
+- **plugins/**: discovery (manifest.json: kind/version/module/deps),
+  изолированный import (сломанный плагин → status-card в лог, не crash),
+  deps-проверка с деградацией, CLI `python3 -m kpp.drivers check|list`;
+  пример `plugins/example-rs485/` (RS-485 реле, lazy pyserial) —
+  проходит unit+e2e с mock-serial.
+- **UI**: /api/drivers (реестр+plugins-статусы); devices-секция: kind-
+  селект из реестра (встроенные+плагины), параметры рендерятся по
+  manifest-схеме (data-path), смена kind — перерисовка карточки
+  (devKindChange), неизвестный kind — маркер + human-ошибка валидатора
+  (не crash).
+- **Тесты**: unit tests/test_drivers.py — 30 (registry/изоляция
+  (broken-import/missing-deps/bad-manifest/init-error), 1-в-1 пульс
+  ipcon, dry, webhook-mock (200/500/недоступность), RTU-mock-serial
+  (кадры/CRC check-value 0x4B37/read_bits), lazy-ошибка pyserial,
+  example-plugin discovery+build, сквозной engine: di_before→
+  plate_result(auto_open)→driver state=open→di_after→state=closed,
+  watchdog); e2e tests/e2e/test_drivers.py — 8 (/api/drivers, /api/
+  actuator, dry-актуатор сквозной на dev-сервисе POST /api/entry/open →
+  state=open→close, webhook-mock (тело+ключ), plugins check CLI
+  OK/FAIL+exit, unknown-kind human-ошибка валидатора, UI kind из
+  реестра+params по manifest+переключение webhook).
 
 ### Риск-заметки для live-шага (7.1d)
 - Live config v2 → v3: 12 ключей (сухие run-ы проверены: миграция
