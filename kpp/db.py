@@ -144,13 +144,16 @@ def ensure_kpp_di_events(repo) -> None:
             cur.execute("create index IDX_KPP_DI_EVENTS_TS on KPP_DI_EVENTS (TS)")
             conn.commit()
             return
-        cur.execute("select count(*) from rdb$columns "
-                    "where rdb$relation_name='KPP_DI_EVENTS' "
-                    "and upper(rdb$column_name)='SOURCE'")
-        if cur.fetchone()[0] == 0:
+        # Legacy-Firebird совместимо: проверка по rdb$columns не во всех
+        # версиях сервера доступна (Table unknown) — делаем try/alter,
+        # дубликат-колонка = безвредная ошибка (паттерн PLATEIMG выше).
+        # Без ключевого слова COLUMN — старые серверы его не принимают.
+        try:
             cur.execute("alter table KPP_DI_EVENTS "
-                        "add column SOURCE varchar(128)")
+                        "add SOURCE varchar(128)")
             conn.commit()
+        except Exception:
+            pass  # колонка уже есть
 
 
 class Repo:
