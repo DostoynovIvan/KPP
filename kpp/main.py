@@ -250,7 +250,7 @@ def build(config: dict, cfg_path: str | None = None,
 
     # --- живое чтение DI для вкладки DI в UI (read-only FC2)
     di_device = None
-    if mb.get("enabled") and not use_mock:
+    if mb.get("enabled") and mb.get("host") and not use_mock:
         from .modbus import ModbusDevice
         di_device = ModbusDevice(host=mb["host"], port=mb.get("port", 502),
                                  unit=mb.get("unit", 1))
