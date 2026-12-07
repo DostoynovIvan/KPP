@@ -188,3 +188,98 @@ class MockSource(FrameSource):
     def ok(self) -> bool:
         with self._lock:
             return self._data is not None
+
+
+class HttpSnapshotSource(FrameSource):
+    """Свежайший JPEG по HTTP-эндпоинту (напр. Hikvision ISAPI
+    /ISAPI/Streaming/channels/<id>/picture): один запрос за interval.
+    Auth: user:pass из URL — сначала Basic, на 401 с Digest-челленджем —
+    Digest (MD5, qop-aware, stdlib). Не держит RTSP-сессию — не consumes
+    слот стриминга камеры (для случая «камера на лимите соединений:
+    RTSP SETUP 500»)."""
+
+    def __init__(self, url: str, interval: float = 1.0, timeout: float = 6.0):
+        import urllib.parse
+        self.name = url
+        self.url = url
+        self.interval = float(interval)
+        self.timeout = float(timeout)
+        parts = urllib.parse.urlsplit(url)
+        self._host = parts.hostname
+        self._port = parts.port or 80
+        self._path = parts.path or "/"
+        self._user = urllib.parse.unquote(parts.username or "")
+        self._pass = urllib.parse.unquote(parts.password or "")
+        self._lock = threading.Lock()
+        self._ts = 0.0
+        self._data: Optional[bytes] = None
+        self._err: Optional[str] = None
+        self._stop = threading.Event()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _fetch(self) -> Optional[bytes]:
+        import hashlib
+        import http.client
+        import re
+
+        def req(headers=None):
+            c = http.client.HTTPConnection(self._host, self._port,
+                                           timeout=self.timeout)
+            c.request("GET", self._path, headers=headers or {})
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+            return r.status, r.getheader("WWW-Authenticate") or "", body
+
+        st, wa, body = req()
+        if st == 401 and self._user:
+            fields = dict(re.findall(r'(\w+)="([^"]*)"', wa))
+            realm, nonce = fields.get("realm", ""), fields.get("nonce", "")
+            if realm and nonce:
+                qop = (fields.get("qop") or "").split(",")[0] or None
+                ha1 = hashlib.md5(f"{self._user}:{realm}:{self._pass}"
+                                  .encode()).hexdigest()
+                ha2 = hashlib.md5(f"GET:{self._path}".encode()).hexdigest()
+                if qop:
+                    nc, cn = "00000001", "0123456789"
+                    resp = hashlib.md5(f"{ha1}:{nonce}:{nc}:{cn}:{qop}:{ha2}"
+                                       .encode()).hexdigest()
+                    auth = (f'Digest username="{self._user}", '
+                            f'realm="{realm}", nonce="{nonce}", nc="{nc}", '
+                            f'cnonce="{cn}", qop="{qop}", uri="{self._path}", '
+                            f'response="{resp}"')
+                else:
+                    resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}"
+                                       .encode()).hexdigest()
+                    auth = (f'Digest username="{self._user}", '
+                            f'realm="{realm}", nonce="{nonce}", '
+                            f'uri="{self._path}", response="{resp}"')
+                st, wa, body = req({"Authorization": auth})
+        return body if st == 200 else None
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                data = self._fetch()
+                if data and data[:2] == b"\xff\xd8":
+                    with self._lock:
+                        self._ts, self._data, self._err = (time.time(),
+                                                           data, None)
+                else:
+                    with self._lock:
+                        self._err = "no-jpeg"
+            except Exception as e:  # noqa: BLE001 — тред не падает
+                with self._lock:
+                    self._err = f"{type(e).__name__}: {str(e)[:60]}"
+            self._stop.wait(self.interval)
+
+    def latest(self) -> Tuple[float, Optional[bytes]]:
+        with self._lock:
+            return self._ts, self._data
+
+    def ok(self) -> bool:
+        with self._lock:
+            return self._data is not None
+
+    def stop(self) -> None:
+        self._stop.set()
