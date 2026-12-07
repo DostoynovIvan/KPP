@@ -31,6 +31,10 @@ config.example.json
 
 ## Быстрый старт
 
+Установка на чистую машину (Ubuntu 22.04+/24.04): `./install.sh` → web-wizard
+на 127.0.0.1:8780 → работает (dry). Полная дока: [**.docs/install.md**](.docs/install.md)
+(системd, бэкап/перенос, оффлайн, CLI `kpp init/backup/restore`).
+
 ```bash
 /home/ivan/.miniforge/bin/python3.14 -m pytest tests/ -q        # юнит-тесты
 cp config.example.json config.json                              # отредактировать
@@ -39,8 +43,8 @@ cp config.example.json config.json                              # отредак
 /home/ivan/.miniforge/bin/python3.14 scripts/report.py 7        # отчёт за 7 дней → reports/
 ```
 
-Запуск как сервис (jarvis, systemd user — как shlagbaum-monitor):
-`deploy/kpp.service`.
+Запуск как сервис: `sudo ./install.sh --systemd --user kpp`
+(шаблоны `deploy/systemd/*.service`; dev-сервер jarvis — как shlagbaum-monitor).
 
 ## Режимы
 
