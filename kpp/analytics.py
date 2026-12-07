@@ -284,8 +284,8 @@ def m8_di(repo, t0: float, t1: float, now: float, max_di: int = 4) -> dict:
     by_day: dict[str, int] = {}
     last_edge: dict[int, float] = {}
     for e in evs:
-        if e.di >= max_di:
-            continue
+        if e.di < 0 or e.di >= max_di:
+            continue  # <0 — виртуальные входы камер (7.8), не физический DI
         if e.state == 1:
             closes[e.di] += 1
             by_day[_day(e.ts)] = by_day.get(_day(e.ts), 0) + 1
@@ -305,7 +305,7 @@ def m8_false_triggers(repo, t0: float, t1: float, max_di: int = 4,
     """Метрика 8б: замыкания DI без проезда в окне window_s (кандидаты на
     ложный датчик). crossings подставляются из analytics()."""
     evs = [e for e in repo.di_events_between(t0, t1)
-           if e.state == 1 and e.di < max_di]
+           if e.state == 1 and 0 <= e.di < max_di]  # <0 — DI камер (7.8)
     return evs
 
 

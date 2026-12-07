@@ -26,7 +26,7 @@ from .cam_plugins import make_camera, ICameraPlugin
 
 
 class CamService:
-    DEDUP_S = 30.0   # окно дедж ANPR (plate, cp)
+    DEDUP_S = 30.0   # окно дедж ANPR (cam, plate, cp)
 
     def __init__(self, repo, engine, cred_for: Optional[Callable] = None,
                  now: Callable[[], float] = time.time):
@@ -91,7 +91,14 @@ class CamService:
         return cb
 
     def _handle(self, cid: str, cam: dict, etype: str, data: dict) -> None:
+        # v3-id чекпоинта (cp1) → имя движка (entry): движок на v2-view
         cp = cam.get("checkpoint")
+        if cp:
+            try:
+                from .config_v3 import _ID_TO_V2_KEY
+                cp = _ID_TO_V2_KEY.get(cp, cp)
+            except Exception:  # noqa: BLE001
+                pass
         iom = cam.get("io_mapping") or {}
         if etype == "di":
             self._on_di(cid, cp, iom, data)
@@ -128,9 +135,9 @@ class CamService:
             return
         conf = float(data.get("confidence") or 0.0)
         now = self.engine.clock()
-        k = (plate, cp)
+        k = (cid, plate, cp)
         if now - self._anpr_seen.get(k, 0.0) < self.DEDUP_S:
-            return  # дедж 30 c
+            return  # дедж 30 c (на камеру: reconnect-цикл шлёт повтор)
         st = self.engine._st.get(cp) or {}
         if cam.get("lpr_priority") != "on" and st.get("state") == "capturing":
             # локальный контур читает кадр — камера fallback: пропускаем
@@ -146,10 +153,15 @@ class CamService:
     # ------------------------------------------------------------------
     def do_open_for_cp(self, cp: str) -> None:
         """Whitelist-хит → DO камеры (do_action camera_do|both)."""
+        try:
+            from .config_v3 import _ID_TO_V2_KEY
+        except Exception:  # noqa: BLE001
+            _ID_TO_V2_KEY = {}
         cams = self._cfg3.get("cameras") or {}
         for cid in sorted(cams):
             c = cams.get(cid) or {}
-            if c.get("checkpoint") != cp:
+            cck = _ID_TO_V2_KEY.get(c.get("checkpoint"), c.get("checkpoint"))
+            if cck != cp:
                 continue
             plugin = self.plugins.get(cid)
             if plugin is None:

@@ -1690,7 +1690,9 @@ async function loadDi(){
     while (tb.rows.length > 1) tb.deleteRow(-1);
     for (const e of hj.slice(0, 300)){
       const tr = document.createElement('tr');
-      tr.innerHTML = '<td>' + new Date(e.ts*1000).toLocaleString('ru') + '</td><td>DI' + e.di +
+      // ФАЗА 7.8: DI камеры — source camera:{id}:{port} (вместо DI-номера)
+      const who = e.source ? '<b style="color:#8fa1b8">'+e.source+'</b>' : ('DI' + e.di);
+      tr.innerHTML = '<td>' + new Date(e.ts*1000).toLocaleString('ru') + '</td><td>' + who +
         '</td><td class="' + (e.state ? 'ok' : 'bad') + '">' +
         (e.state ? 'замкнуто' : 'разомкнуто') + '</td>';
       tb.appendChild(tr);
@@ -2334,7 +2336,7 @@ function _camPluginV3(id, c){
   return '<div style="margin-top:10px;border-top:1px dashed #2c3a4d;padding-top:10px">'+
     '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'+
     '<b style="font-size:13px">Плагин (события + I/O)</b>'+
-    '<select data-path="cameras.'+id+'.plugin_id" id="camplug-'+id+'" style="width:230px" onchange="camPlugChanged(\''+id+'\')">'+
+    '<select data-path="cameras.'+id+'.plugin_id" id="camplug-'+id+'" style="width:230px" onchange="camPlugChanged(\\''+id+'\\')">'+
       '<option value=""'+(!c.plugin_id?' selected':'')+'>— legacy (URL выше, без событий) —</option>'+
       '<option value="onvif"'+(c.plugin_id==='onvif'?' selected':'')+'>ONVIF (generic)</option>'+
       '<option value="hikvision"'+(c.plugin_id==='hikvision'?' selected':'')+'>Hikvision (ISAPI)</option>'+
@@ -2344,7 +2346,7 @@ function _camPluginV3(id, c){
     '<div class="fld" style="margin-top:8px"><label>Адрес камеры (IP:порт, ISAPI)</label>'+
     '<input type="text" data-path="cameras.'+id+'.host" style="width:200px" value="'+_esc3(c.host||'')+'" placeholder="192.0.2.60">'+
     '<input type="number" data-path="cameras.'+id+'.port" style="width:80px" value="'+(c.port!=null?c.port:80)+'" placeholder="80">'+
-    '<button class="st" onclick="camTest(\''+id+'\')">Проверить соединение</button>'+
+    '<button class="st" onclick="camTest(\\''+id+'\\')">Проверить соединение</button>'+
     '<span id="camtest-'+id+'" style="font-size:12px"></span>'+
     '</div>'+
     '<div class="fld"><label>Приоритет ANPR (embedded LPR камеры vs локальный)</label>'+lprSel+
@@ -2511,7 +2513,7 @@ async function openCamWizard(){
   const cps = Object.keys((_cfg||{}).checkpoints||{});
   ov.innerHTML = '<div style="background:#141a23;border:1px solid #2c3a4d;border-radius:8px;padding:18px;width:520px;max-height:90vh;overflow-y:auto">'+
     '<b style="font-size:15px">Добавить камеру — шаг <span id="cw-step">1</span>/3</b>'+
-    '<button class="st" onclick="document.getElementById(\'cw-ov\').remove()" style="float:right">Закрыть</button>'+
+    '<button class="st" onclick="document.getElementById(\\'cw-ov\\').remove()" style="float:right">Закрыть</button>'+
     '<div id="cw-s1" class="fld" style="margin-top:12px"><label>Вендор / плагин камеры</label>'+
     '<select id="cw-vendor" style="width:100%">'+vendOpts+'</select>'+
     '<div class="hint">Вендор определяет, какие события и I/O доступны. Legacy — обычный RTSP/HTTP (камера без событий, локальный ANPR).</div>'+
@@ -3428,12 +3430,21 @@ def make_app(app: AppState) -> FastAPI:
         if pid and not (req.host or "").strip():
             raise HTTPException(400, "host обязателен для плагинной камеры")
         body = app.current_config()
+        # v2-имя чекпоинта (entry/exit) → v3-id (cp1/cp2) при disk v3
+        ck = req.checkpoint
+        if app._disk_schema == 3 and ck in ("entry", "exit"):
+            from .config_v3 import _V2_KEY_TO_ID
+            ck = _V2_KEY_TO_ID.get(ck, ck)
+        if ck and ck not in (body.get("checkpoints") or {}):
+            raise HTTPException(
+                400, f"чекпоинт «{req.checkpoint}» не найден "
+                     f"(есть: {', '.join(sorted(body.get('checkpoints') or {}))})")
         cams = body.setdefault("cameras", {})
         n = 1
         while f"cam{n}" in cams:
             n += 1
         cid = f"cam{n}"
-        c = {"checkpoint": req.checkpoint,
+        c = {"checkpoint": ck,
              "label": req.label or f"Камера {n}",
              "roles": ["main"], "plugin_id": pid}
         if pid:
@@ -3985,7 +3996,8 @@ def make_app(app: AppState) -> FastAPI:
         limit = max(1, min(int(limit), 1000))
         out = []
         for e in app.repo.recent_di_events(limit):
-            out.append({"ts": e.ts, "di": e.di, "state": e.state})
+            out.append({"ts": e.ts, "di": e.di, "state": e.state,
+                        "source": e.source})
         return out
 
     # ---- аналитика (фаза 5): агрегаты + экспорт

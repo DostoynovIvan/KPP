@@ -456,7 +456,7 @@ def test_v3_add_remove_camera(page2, srv):
     удалить -> камеры-зависимости чекпоинтов сбрасываются."""
     _go_settings(page2)
     page2.evaluate("confirm = () => true")
-    page2.locator('#tab4 button:has-text("+ Добавить камеру")').click()
+    page2.locator('#tab4 button:has-text("+ Добавить камеру (legacy)")').click()
     page2.wait_for_function(
         "document.querySelector('select[data-path=\"cameras.cam3.checkpoint\"]') !== null",
         timeout=5000)
