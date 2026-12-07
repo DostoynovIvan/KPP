@@ -536,8 +536,11 @@ class AppState:
     ENV_PATH = ".env"
 
     def _write_env(self, key: str, value: str) -> bool:
-        """Запись строки KEY=value в корневой .env (cwd anpr-web)."""
-        p = os.path.join(os.path.dirname(self.cfg_path or "."), "..",
+        """Запись строки KEY=value в .env рядом с config.json — именно этот
+        файл читает anpr-web (pydantic-settings env_file=".env" относительно
+        CWD; CWD anpr-web.service == каталог установки kpp, там же config.json).
+        Дефолт e2e: cfg_path во временном каталоге -> .env рядом с ним."""
+        p = os.path.join(os.path.dirname(self.cfg_path or "."),
                          self.ENV_PATH)
         try:
             lines = open(p, encoding="utf-8").read().splitlines() if \
