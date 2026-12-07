@@ -1,0 +1,9 @@
+# KPP — ANPR-окружение (отдельный venv envs/anpr; install.sh)
+# fast-plate-ocr + зависимости ядра распознавания. Ядро anpr-pipeline
+# не модифицируется KPP (чужой пакет, своя версия).
+anpr-pipeline==0.3.0
+fast-plate-ocr==1.1.0
+fast-alpr==0.4.0
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
+numpy==2.5.5

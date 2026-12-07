@@ -1,0 +1,5 @@
+# KPP — dev-зависимости (install.sh --dev): тесты + e2e
+-r requirements.txt
+pytest
+playwright
+# после: python -m playwright install chromium (install.sh делает сам)

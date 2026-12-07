@@ -1,0 +1,16 @@
+[Unit]
+Description=KPP barrier control service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# {{WORKDIR}} / {{VENV_PY}} / {{USER}} — подставляет install.sh --systemd
+WorkingDirectory={{WORKDIR}}
+Environment=KPP_CONFIG={{WORKDIR}}/config.json
+ExecStart={{VENV_PY}} -m kpp.main {{WORKDIR}}/config.json
+Restart=on-failure
+RestartSec=5
+User={{USER}}
+
+[Install]
+WantedBy=multi-user.target

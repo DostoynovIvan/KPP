@@ -1,0 +1,15 @@
+[Unit]
+Description=KPP shadow monitor (DI x cameras x LPR, read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# {{WORKDIR}} / {{VENV_PY}} / {{USER}} — подставляет install.sh --systemd
+WorkingDirectory={{WORKDIR}}
+ExecStart={{VENV_PY}} {{WORKDIR}}/scripts/shadow_run.py
+Restart=on-failure
+RestartSec=10
+User={{USER}}
+
+[Install]
+WantedBy=multi-user.target
