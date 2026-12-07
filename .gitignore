@@ -30,3 +30,6 @@ secrets.db
 secrets.db-wal
 secrets.db-shm
 kpp/datasets/
+
+# live-перевод (частный runbook)
+.docs/live-switchover-7.1d.md
