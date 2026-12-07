@@ -141,6 +141,39 @@ def test_watcher_applies_valid_change():
         assert w.last_ok and not w.last_error
 
 
+def test_watcher_v3_raw_keyword_regress():
+    """Live-баг 07.12: ConfigWatcher v3-путь вызывает on_reload(v2, raw=cfg).
+    Колбэк с сигнатурой (c) — как в scripts/shadow_run.py — падал TypeError
+    при каждом изменении v3-конфига (cfg_reload_error в KPP_EVENTS).
+    Регрессия: колбэк в shadow-стиле (c, raw=None) обязан получить вызов.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "config.json")
+        v2, _ = migrate(copy.deepcopy(V1))
+        from kpp.config_v3 import migrate_v2_to_v3
+        v3 = migrate_v2_to_v3(v2)
+        json.dump(v3, open(p, "w"))
+        seen = []
+
+        def cb(c, raw=None):
+            seen.append((c, raw))
+
+        w = ConfigWatcher(p, cb, interval=0.05, log=lambda *a: None)
+        w.start()
+        time.sleep(0.15)
+        v3["shadow"]["motion_thresh"] = 0.03
+        json.dump(v3, open(p, "w"))
+        t0 = time.time()
+        while not seen and time.time() - t0 < 3:
+            time.sleep(0.05)
+        w.stop()
+        assert seen, "колбэк не вызван по v3-конфигу"
+        c, raw = seen[0]
+        assert c["shadow"]["motion_thresh"] == 0.03  # v2-view
+        assert raw is not None and raw["schema"] == 3  # raw с диска
+        assert w.last_ok and not w.last_error
+
+
 def test_watcher_rejects_invalid_keeps_old():
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "config.json")

@@ -162,14 +162,15 @@ def main():
                         lpr_stats=lpr_stats)
 
     # hot-reload shadow.*/lpr.* (config v2/v3, design §2): mtime 10 c
-    # -> validate -> reload
+    # -> validate -> reload. Контракт ConfigWatcher: callback(cfg, raw=None)
+    # (v3-путь передаёт raw= — lambda обязан принимать keyword-аргумент).
     logging.getLogger("kpp.shadow").info("shadow: hot-reload включён")
     from kpp.config_reload import ConfigWatcher
     watch = ConfigWatcher(
         cfg_path,
-        lambda c: mon.reload_cfg(c.get("shadow", {}),
-                                 lpr=c.get("lpr") if isinstance(
-                                     c.get("lpr"), dict) else None),
+        lambda c, raw=None: mon.reload_cfg(c.get("shadow", {}),
+                                           lpr=c.get("lpr") if isinstance(
+                                               c.get("lpr"), dict) else None),
         repo=repo,
         log=lambda *a: logging.getLogger("kpp.shadow").info(*a))
     watch.start()
