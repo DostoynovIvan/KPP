@@ -57,7 +57,9 @@ def srv(tmp_path_factory):
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
     os.chmod(cfg_path, 0o600)
-    env_path = str(cfg_dir.parent / ".env")
+    # .env рядом с config.json — именно этот файл пишет/читает сервер
+    # (_write_env: dirname(cfg_path), CWD anpr-web == каталог установки)
+    env_path = str(cfg_dir / ".env")
     with open(env_path, "w", encoding="utf-8") as f:
         f.write("ANPR_API_KEY=e2e\n")
 
