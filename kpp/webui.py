@@ -183,7 +183,7 @@ class AppState:
                  di_device=None, di_count: int = 4,
                  media_dirs: Optional[list[str]] = None,
                  cfg_path: Optional[str] = None, config: Optional[dict] = None,
-        raw_config: Optional[dict] = None):
+        raw_config: Optional[dict] = None, wizard_mode: bool = False):
         self.engine = engine
         self.repo = repo
         self.cams = cams
@@ -198,6 +198,7 @@ class AppState:
         self._cfg = json.loads(json.dumps(config or {}))
         self._cfg_lock = threading.Lock()
         self.watcher = None            # ConfigWatcher (ставит main.py)
+        self.wizard_mode = wizard_mode  # фАЗА 7.7: bootstrap-режим (нет config)
         self.di_poller = None          # DIPoller (ставит main.py; hot-rebuild)
         self.camsvc = None             # ФАЗА 7.8: CamService (ставит main.py)
         # фАЗА 7.3: API-токены + /v1 (tokens.db рядом с config.json, 0600)
@@ -3089,6 +3090,192 @@ def _fmt_dur(s: float) -> str:
     return f"{sec}с"
 
 
+class BwInitReq(BaseModel):
+    """7.7 wizard: POST /api/bootstrap/init (до инициализации — без auth)."""
+    site: str = "Мой объект"
+    user: str
+    password: str
+    mode: str = "dry"            # dry | live
+    port: int = 8780
+    checkpoints: list[dict] = []
+    modbus: dict = {}
+
+
+WIZARD_HTML = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KPP — первый запуск</title>
+<style>
+ body{background:#101720;color:#dfe7f0;font:14px/1.5 system-ui,sans-serif;margin:0}
+ .wrap{max-width:640px;margin:6vh auto;padding:0 16px}
+ h1{font-size:20px;margin:0 0 4px}
+ .hint{color:#8fa1b8;font-size:12.5px}
+ .card{background:#18222f;border:1px solid #2c3a4d;border-radius:10px;
+  padding:20px;margin-top:14px}
+ .step{display:none}.step.on{display:block}
+ .fld{margin:10px 0}
+ label{display:block;color:#9fb1c8;font-size:12.5px;margin-bottom:3px}
+ input,select{background:#101720;border:1px solid #2c3a4d;color:#dfe7f0;
+  border-radius:6px;padding:7px 9px;width:100%;box-sizing:border-box}
+ .row{display:flex;gap:8px;align-items:center}
+ .btn{background:#2563eb;border:0;color:#fff;border-radius:7px;
+  padding:9px 16px;font-size:14px;cursor:pointer}
+ .btn.st{background:#24313f;color:#dfe7f0}
+ .btn:disabled{opacity:.45;cursor:default}
+ .dots{display:flex;gap:6px;margin:14px 0}
+ .dot{width:26px;height:5px;border-radius:3px;background:#24313f}
+ .dot.on{background:#2563eb}
+ .cp{border:1px solid #2c3a4d;border-radius:8px;padding:10px;margin:8px 0}
+ .err{color:#ff8f8f;font-size:13px;min-height:18px;margin-top:8px}
+ .ok{color:#7fd79a;font-size:15px}
+</style></head><body>
+<div class="wrap">
+ <h1>KPP — мастер первого запуска</h1>
+ <div class="hint">Config.json не найден. Пять шагов — и комплекс работает
+ (dry-режим: без камер и Modbus, всё в памяти; живые объекты подключатся
+ позже в UI). После сохранения config.json будет записан (0600), vault
+ инициализирован, и страница перезагрузится (попросит admin-логин).</div>
+ <div class="card">
+  <div class="dots">
+   <div class="dot on" id="d1"></div><div class="dot" id="d2"></div>
+   <div class="dot" id="d3"></div><div class="dot" id="d4"></div>
+  </div>
+  <div class="step on" id="w1">
+   <div class="fld"><label>Имя объекта (сайта)</label>
+    <input id="bw-site" value="Мой объект" maxlength="64"></div>
+   <button class="btn" onclick="bwNext(2)">Далее</button>
+  </div>
+  <div class="step" id="w2">
+   <div class="fld"><label>Admin-логин</label>
+    <input id="bw-user" value="admin" maxlength="32"></div>
+   <div class="fld"><label>Admin-пароль (мин. 8 символов)</label>
+    <input id="bw-pass" type="password" maxlength="64"></div>
+   <div class="fld"><label>Повторите пароль</label>
+    <input id="bw-pass2" type="password" maxlength="64"></div>
+   <div class="err" id="bw-e2"></div>
+   <div class="row"><button class="btn st" onclick="bwNext(1)">Назад</button>
+    <button class="btn" onclick="bwStep3()">Далее</button></div>
+  </div>
+  <div class="step" id="w3">
+   <div class="hint">Чекпоинты (минимум 1). Типы: въезд/выезд/парковка/
+    шлагбаун/свой. Каналы датчиков/реле назначаются позже в Настройках.</div>
+   <div id="bw-cps"></div>
+   <button class="btn st" onclick="bwAddCp()" style="margin-top:6px">+ чекпоинт</button>
+   <div class="err" id="bw-e3"></div>
+   <div class="row" style="margin-top:10px">
+    <button class="btn st" onclick="bwNext(2)">Назад</button>
+    <button class="btn" onclick="bwNext(4)">Далее</button></div>
+  </div>
+  <div class="step" id="w4">
+   <div class="fld"><label>Режим</label>
+    <select id="bw-mode" onchange="bwModeCh()">
+     <option value="dry" selected>Dry-run — без Modbus и камер (всё в памяти, сразу рабочий UI)</option>
+     <option value="live">Live-данные — ipcon-modbus (камеры позже в UI)</option>
+    </select></div>
+   <div id="bw-mb" style="display:none">
+    <div class="fld"><label>Modbus (ipcon) — IP контроллера</label>
+     <input id="bw-mb-host" placeholder="192.0.2.10" maxlength="40"></div>
+    <div class="row">
+     <div class="fld" style="flex:0 0 110px"><label>Порт</label>
+      <input id="bw-mb-port" type="number" value="502"></div>
+     <div class="fld" style="flex:0 0 90px"><label>Unit</label>
+      <input id="bw-mb-unit" type="number" value="1"></div>
+     <div class="fld" style="flex:1"><label>DI каналов</label>
+      <input id="bw-mb-di" type="number" value="4"></div>
+    </div>
+   </div>
+   <div class="err" id="bw-e4"></div>
+   <div class="row" style="margin-top:10px">
+    <button class="btn st" onclick="bwNext(3)">Назад</button>
+    <button class="btn" id="bw-save" onclick="bwSave()">Создать и запустить</button>
+   </div>
+  </div>
+  <div class="step" id="w5">
+   <div class="ok">Готово. Config записан, vault инициализирован.</div>
+   <div class="hint" style="margin-top:8px">Перезагружаем страницу —
+    браузер попросит admin-логин и пароль.</div>
+   <div class="err" id="bw-e5"></div>
+  </div>
+ </div>
+<script>
+const KINDS = [['entry','Въезд'],['exit','Выезд'],['parking','Парковка'],
+  ['gate','Шлагбаун'],['custom','Свой']];
+let cps = [{id:'cp1', label:'Въезд', kind:'entry'},
+           {id:'cp2', label:'Выезд', kind:'exit'}];
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;')
+ .replace(/</g,'&lt;').replace(/"/g,'&quot;');}
+function renderCps(){
+  const el = document.getElementById('bw-cps'); el.innerHTML='';
+  cps.forEach((c,i)=>{
+    const d = document.createElement('div'); d.className='cp';
+    d.innerHTML =
+     '<div class="row">'+
+     '<div class="fld" style="flex:1"><label>Имя</label>'+
+      '<input value="'+esc(c.label)+'" onchange="cps['+i+'].label=this.value" maxlength="40"></div>'+
+     '<div class="fld" style="flex:1"><label>Тип</label>'+
+      '<select onchange="cps['+i+'].kind=this.value">'+
+       KINDS.map(k=>'<option value="'+k[0]+'"'+(k[0]===c.kind?' selected':'')+'>'+k[1]+'</option>').join('')+
+      '</select></div>'+
+     '<div class="fld" style="flex:0 0 80px"><label>id</label>'+
+      '<input value="'+esc(c.id)+'" onchange="cps['+i+'].id=this.value" maxlength="12"></div>'+
+     (cps.length>1?'<div style="align-self:flex-end"><button class="btn st" style="padding:7px 10px" onclick="cps.splice('+i+',1);renderCps()">x</button></div>':'')+   
+     '</div>';
+    el.appendChild(d);
+  });
+}
+function bwAddCp(){
+  let n = cps.length + 1; let id = 'cp'+n;
+  while(cps.some(c=>c.id===id)) { n++; id='cp'+n; }
+  cps.push({id:id, label:'Точка '+n, kind:'custom'}); renderCps();
+}
+function bwModeCh(){
+  document.getElementById('bw-mb').style.display =
+   document.getElementById('bw-mode').value==='live' ? 'block':'none';
+}
+function bwNext(n){
+  for(let i=1;i<=4;i++) document.getElementById('w'+i).classList.toggle('on', i===n);
+  for(let i=1;i<=4;i++) document.getElementById('d'+i).classList.toggle('on', i<=n);
+}
+function bwStep3(){
+  const u=document.getElementById('bw-user').value.trim();
+  const p=document.getElementById('bw-pass').value;
+  const p2=document.getElementById('bw-pass2').value;
+  const e=document.getElementById('bw-e2'); e.textContent='';
+  if(!u){ e.textContent='нужен admin-логин'; return; }
+  if(p.length<8){ e.textContent='пароль: минимум 8 символов'; return; }
+  if(p!==p2){ e.textContent='пароли не совпадают'; return; }
+  bwNext(3); renderCps();
+}
+async function bwSave(){
+  const e=document.getElementById('bw-e4'); e.textContent='';
+  const body = {
+    site: document.getElementById('bw-site').value.trim() || 'Мой объект',
+    user: document.getElementById('bw-user').value.trim(),
+    password: document.getElementById('bw-pass').value,
+    mode: document.getElementById('bw-mode').value,
+    checkpoints: cps,
+    modbus: { host: document.getElementById('bw-mb-host').value.trim(),
+              port: parseInt(document.getElementById('bw-mb-port').value||'502',10),
+              unit: parseInt(document.getElementById('bw-mb-unit').value||'1',10),
+              di_count: parseInt(document.getElementById('bw-mb-di').value||'4',10) }
+  };
+  document.getElementById('bw-save').disabled = true;
+  let r;
+  try { r = await (await fetch('/api/bootstrap/init', {method:'POST',
+    headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})).json(); }
+  catch(err){ e.textContent='ошибка сети: '+err; document.getElementById('bw-save').disabled=false; return; }
+  if(!r.ok){ e.textContent = r.error||'ошибка'; document.getElementById('bw-save').disabled=false; return; }
+  for(let i=1;i<=4;i++) document.getElementById('w'+i).classList.remove('on');
+  document.getElementById('w5').classList.add('on');
+  document.querySelectorAll('.dot').forEach(d=>d.classList.add('on'));
+  setTimeout(()=>location.reload(true), 1500);
+}
+renderCps();
+</script>
+</body></html>
+"""
+
+
 def make_app(app: AppState) -> FastAPI:
     api = FastAPI(title="KPP control")
     api.state.app = app
@@ -3097,10 +3284,50 @@ def make_app(app: AppState) -> FastAPI:
     from .api_v1 import make_v1_routes
     make_v1_routes(api, app)
 
-    @api.get("/", response_class=HTMLResponse,
-             dependencies=[Depends(_check_auth)])
-    def index():
-        return HTML
+    @api.get("/", response_class=HTMLResponse)
+    def index(request: Request,
+              authorization: Optional[str] = Header(default=None)):
+        if not app.wizard_mode:
+            _check_auth(request, authorization)   # 401, если не так
+        return WIZARD_HTML if app.wizard_mode else HTML
+
+    # -------------------------------------------------- фАЗА 7.7: bootstrap
+    @api.get("/api/bootstrap/status")
+    def bootstrap_status():
+        return {"initialized": not app.wizard_mode,
+                "config": bool(app.cfg_path)}
+
+    @api.post("/api/bootstrap/init")
+    def bootstrap_init(req: BwInitReq):
+        if not app.wizard_mode:
+            raise HTTPException(409, "config уже инициализирован")
+        from .bootstrap import BootstrapError, build_config, write_config
+        from .config_v3 import v3_to_v2_view
+        try:
+            cfg = build_config(req.site, req.user, req.password,
+                               req.checkpoints, mode=req.mode,
+                               modbus=req.modbus, port=req.port,
+                               host="0.0.0.0")
+        except BootstrapError as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
+        try:
+            write_config(cfg, app.cfg_path)
+        except BootstrapError as e:
+            return {"ok": False, "error": str(e)}
+        # hot-apply: движок (новые cp), UI-креды, wizard_mode off
+        app.user, app.password = req.user, req.password
+        app._cfg = json.loads(json.dumps(cfg))
+        app.dry_run = cfg.get("dry_run", True)
+        app.wizard_mode = False
+        try:
+            app.on_config_reload(v3_to_v2_view(cfg), raw=cfg)
+        except Exception as e:  # noqa: BLE001
+            logging.getLogger("kpp.bootstrap").warning(
+                "bootstrap hot-apply: %r", e)
+        return {"ok": True}
+
 
     @api.get("/cam/{name}/stream", dependencies=[Depends(_check_auth)])
     def cam_stream(name: str):

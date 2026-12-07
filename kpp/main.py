@@ -356,15 +356,88 @@ class DIPoller:
             time.sleep(self.poll_s)
 
 
+def _cli(args: list[str]) -> None:
+    """CLI-подкоманды 7.7: init / backup / restore."""
+    import argparse
+    p = argparse.ArgumentParser(prog="kpp", description="KPP комплекс")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pi = sub.add_parser("init", help="создать config.json v3 (первый запуск)")
+    pi.add_argument("--wizardless", action="store_true",
+                    help="без браузера (по умолчанию и так)")
+    g = pi.add_mutually_exclusive_group(required=True)
+    g.add_argument("--dry-run", dest="mode", action="store_const",
+                   const="dry", help="dry-режим (без Modbus, всё в памяти)")
+    g.add_argument("--live", dest="mode", action="store_const",
+                   const="live", help="live-данные (нужен --modbus-host)")
+    pi.add_argument("--site", default="Мой объект", help="имя объекта")
+    pi.add_argument("--user", required=True, help="admin-логин")
+    pi.add_argument("--pass", required=True, dest="password", help="admin-пароль")
+    pi.add_argument("--port", type=int, default=8780)
+    pi.add_argument("--host", default="0.0.0.0")
+    pi.add_argument("--modbus-host", default="", help="live: IP контроллера")
+    pi.add_argument("--modbus-port", type=int, default=502)
+    pi.add_argument("--modbus-unit", type=int, default=1)
+    pi.add_argument("--cfg", default=os.path.join(BASE, "config.json"),
+                    help="путь config.json (деф. каталог проекта)")
+
+    pb = sub.add_parser("backup", help="бэкап (config+vault+tokens → zip 0600)")
+    pb.add_argument("path", nargs="?", default="",
+                    help="путь zip (деф. kpp-backup-<ts>.zip рядом с config)")
+    pb.add_argument("--dir", default=BASE, help="каталог с config.json")
+
+    pr = sub.add_parser("restore", help="восстановление из бэкап-zip")
+    pr.add_argument("zip", help="файл бэкапа")
+    pr.add_argument("--dir", default=BASE, help="каталог восстановления")
+
+    a = p.parse_args(args)
+    from .bootstrap import wizardless_init
+    from .backup import make_backup, restore as b_restore
+    if a.cmd == "init":
+        modbus = ({"host": a.modbus_host, "port": a.modbus_port,
+                   "unit": a.modbus_unit} if a.mode == "live" else None)
+        cfg = wizardless_init(a.cfg, a.site, a.user, a.password,
+                              mode=a.mode, modbus=modbus,
+                              port=a.port, host=a.host)
+        print(f"[kpp] config создан: {a.cfg} (0600) — режим: "
+              f"{'dry-run' if a.mode == 'dry' else 'live'}; "
+              f"чекпоинтов: {len(cfg['checkpoints'])}; vault: инициализирован")
+        print("[kpp] запуск: python -m kpp.main")
+    elif a.cmd == "backup":
+        z = make_backup(a.dir, a.path or None)
+        print(f"[kpp] бэкап: {z} (0600)")
+    else:
+        files = b_restore(a.zip, a.dir)
+        print(f"[kpp] восстановлено ({', '.join(files)}): каталог {a.dir}")
+        print("[kpp] перезапустите сервис (systemctl restart kpp)")
+
+
 def main():
-    cfg_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(BASE, "config.json")
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("init", "backup", "restore"):
+        _cli(argv)
+        return
+    cfg_path = argv[0] if argv else os.path.join(BASE, "config.json")
+    wizard_mode = False
     if not os.path.exists(cfg_path):
-        cfg_path = os.path.join(BASE, "config.example.json")
-        print(f"[kpp] config не найден — dev-режим (example config): {cfg_path}")
-    config = load_cfg(cfg_path)
+        if "--example" in argv:  # dev-откат (7.7): пример вместо wizard
+            cfg_path = os.path.join(BASE, "config.example.json")
+            print(f"[kpp] config не найден — dev-режим (example config): {cfg_path}")
+        else:
+            # ФАЗА 7.7: первый запуск — web-wizard (bootstrap-режим, 127.0.0.1)
+            from .bootstrap import bootstrap_config
+            config = bootstrap_config()
+            wizard_mode = True
+            print("[kpp] config не найден — мастер первого запуска: "
+                  "http://127.0.0.1:8780 (dry, только 127.0.0.1, "
+                  "CLI: python -m kpp.main init --wizardless --dry-run "
+                  "--user U --pass P)")
+    if not wizard_mode:
+        config = load_cfg(cfg_path)
     ui_cfg = config.get("ui", {})
     app, _ui, _rec, _repo = build(config, cfg_path=cfg_path)
     state = app.state.app   # AppState
+    state.wizard_mode = wizard_mode
     # hot-reload: watch (10 c) -> validate -> engine.reload_cfgs + UI-креды
     from .config_reload import ConfigWatcher
     watcher = ConfigWatcher(cfg_path, state.on_config_reload, repo=_repo,
