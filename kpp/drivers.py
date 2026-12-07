@@ -521,6 +521,13 @@ def discover_plugins(root: str, cfg: Optional[dict] = None) -> list[dict]:
             kind = str(man.get("kind") or slug)
             if not kind:
                 raise ValueError("manifest: нет «kind»")
+            if kind == "camera":
+                # ФАЗА 7.8: camera-плагины — другой слой
+                # (kpp.cam_plugins.discover_camera_plugins)
+                status.append({"slug": slug, "kind": kind, "ok": True,
+                               "error": None, "version": str(man.get("version") or ""),
+                               "origin": f"plugins/{slug}"})
+                continue
             entry["kind"] = kind
             entry["version"] = str(man.get("version") or "")
             reg = _registry_view()

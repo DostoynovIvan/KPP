@@ -78,6 +78,11 @@ def kpp_server():
     cfg = migrate_v2_to_v3(cfg)
     # config на диске (0600, tmp) — /api/config POST работает как в live
     cfg_dir = tempfile.mkdtemp(prefix="kpp-e2e-")
+    # ФАЗА 7.8: плагины (камеры/notifier) — те же, что в проекте (symlink;
+    # discover_camera_plugins/discover_plugins — из dirname(cfg_path)/plugins)
+    _plugins_src = os.path.join(ROOT, "plugins")
+    if os.path.isdir(_plugins_src):
+        os.symlink(_plugins_src, os.path.join(cfg_dir, "plugins"))
     cfg_path = os.path.join(cfg_dir, "config.json")
     with open(cfg_path, "w", encoding="utf-8") as f:
         import json as _json

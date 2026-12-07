@@ -329,10 +329,18 @@ class EventEngine:
         (plate, cp) держит CamService."""
         now = self._now(now)
         st = self._st[cp]
+        cfg = self.cfgs[cp]
         if st["state"] == "open":
             self._log("camera_plate", cp, plate=plate,
                       detail="шлагбаум уже открыт (camera_lpr) — без действия")
             return "already_open"
+        # тот же гейт, что у локального пайплайна: manual-режим —
+        # решение за оператором (fail-closed)
+        if not (self.auto_open or cfg.auto_open):
+            self._log("camera_plate", cp, plate=plate,
+                      detail=f"ручной режим: номер записан (conf={confidence:.2f}), "
+                             "решение за оператором")
+            return "captured_manual"
         car = self.repo.find_car(plate)
         if car is not None and car.allowed:
             self._open(cp, now, source=source, plate=plate)

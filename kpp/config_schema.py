@@ -75,6 +75,13 @@ def _validate_cameras(errors, cams):
         if not isinstance(c, dict):
             _err(errors, p, "объект")
             continue
+        # ФАЗА 7.8: плагинная камера (plugin_id) — url не обязателен
+        # (источник = RTSP, собранный плагином из host + кред vault)
+        pid = c.get("plugin_id")
+        if isinstance(pid, str) and pid:
+            _check_range(errors, p, c, "snap_width", 16, 3840, "int")
+            _check_range(errors, p, c, "quality", 1, 100, "int")
+            continue
         url = c.get("url", "")
         source = c.get("source", "rtsp")
         if source not in ("rtsp", "http", "onvif"):

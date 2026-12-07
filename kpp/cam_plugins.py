@@ -191,9 +191,6 @@ def discover_camera_plugins(root: str) -> list[dict]:
                 continue  # чужой тип (notifier/driver) — не наш слой
             vendor = str(man.get("vendor") or slug)
             entry["vendor"] = vendor
-            if vendor in CAMERA_REGISTRY:
-                entry["ok"] = True  # уже зарегистрирован
-                continue
             mod_p = os.path.join(d, str(man.get("module") or "plugin.py"))
             if not os.path.isfile(mod_p):
                 raise CameraError(f"модуль {man.get('module')} не найден")
@@ -209,6 +206,9 @@ def discover_camera_plugins(root: str) -> list[dict]:
             if cls is None:
                 raise CameraError("плагин не экспортирует plugin_class "
                                   "(ICameraPlugin)")
+            # ПЕРЕЗАПИСЬ: декоратор @camera_plugin при импорте мог уже
+            # зарегистрировать vendor с builtin=True — manifest-данные
+            # (origin/caps) приоритетнее.
             CAMERA_REGISTRY[vendor] = {
                 "name": str(man.get("name") or vendor),
                 "version": str(man.get("version") or "1.0"),

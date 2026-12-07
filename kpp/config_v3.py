@@ -664,9 +664,12 @@ def validate_config_v3(cfg: dict) -> tuple[bool, list[str]]:
         _validate_cameras(errors, cfg["cameras"])
         _validate_v3_cam_ext(errors, cfg["cameras"])
         for name, c in cfg["cameras"].items():
-            if isinstance(c, dict) and "checkpoint" in c and \
-                    c["checkpoint"] is not None and \
-                    c["checkpoint"] not in (cfg.get("checkpoints") or {}):
+            if not isinstance(c, dict):
+                continue
+            ck = c.get("checkpoint")
+            # checkpoint: v3-id (cp1) или v2-имя (entry/exit) — оба OK
+            if ck is not None and ck not in (cfg.get("checkpoints") or {}) \
+                    and ck not in _V2_KEY_TO_ID:
                 _err(errors, f"cameras.{name}.checkpoint",
                      f"неизвестный чекпоинт "
                      f"(есть: {', '.join(sorted(cfg.get('checkpoints') or {}))})")
