@@ -72,6 +72,12 @@ if [[ ! -x "$VENV/bin/python" ]]; then
   "$PY" -m venv "$VENV" \
     || die "не создался venv" "Ubuntu: sudo apt install python3-venv (или python3.11-venv)"
 fi
+# venv без pip (половинчатый из прошлого запуска / нет ensurepip): пробуем добороть
+if ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+  "$VENV/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 \
+    || die "venv без pip (битый остаток прошлого запуска?)" \
+       "удалите и повторите: rm -rf $VENV && sudo apt install python3-venv && ./install.sh"
+fi
 "$VENV/bin/python" -m pip install --upgrade pip >/dev/null 2>&1 \
   || echo "  ⚠ pip upgrade без сети — продолжаю с текущим pip"
 REQS="-r requirements.txt"
@@ -94,10 +100,19 @@ else
   if [[ ! -x "$ANPR_VENV/bin/python" ]]; then
     "$PY" -m venv "$ANPR_VENV" \
       || die "не создался anpr-venv" "sudo apt install python3-venv"
+    if ! "$ANPR_VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+      "$ANPR_VENV/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 \
+        || die "anpr-venv без pip (битый остаток прошлого запуска?)" \
+           "удалите и повторите: rm -rf $ANPR_VENV && ./install.sh"
+    fi
     "$ANPR_VENV/bin/python" -m pip install -r requirements-anpr.txt \
       || die "pip install (anpr) не удался" \
         "тяжёлые зависимости (onnxruntime); оффлайн — см. шапку install.sh"
   else
+    if ! "$ANPR_VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+      "$ANPR_VENV/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 \
+        || echo "  ⚠ anpr-venv без pip — пропускаю обновление anpr-зависимостей"
+    fi
     "$ANPR_VENV/bin/python" -m pip install -r requirements-anpr.txt \
       || echo "  ⚠ anpr-зависимости не обновлены (сеть?) — использую имеющиеся"
   fi
