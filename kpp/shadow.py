@@ -94,6 +94,26 @@ class ShadowMonitor:
         with open(os.path.join(self.log_dir, "di_log.csv"), "a") as f:
             f.write(",".join([f"{ts:.0f}", iso] + [str(x) for x in b]) + "\n")
 
+    # ------------------------------------------------------------------ source health
+    def _src_health(self, ts: float):
+        """Здоровье источников камер: нет кадров > 60 c -> WARNING в лог
+        (троттлинг 120 c/камера). Инцидент 08.12: shadow ~9 c не давал
+        снапсов (камеры/фолбэк), а в логе не было ни одной строки об этом —
+        молчаливые continue в _motion/_snap."""
+        for name, src in self.cams.items():
+            try:
+                frame_ts, _ = src.latest()
+            except Exception:  # noqa: BLE001 — здоровье не роняет цикл
+                frame_ts = 0.0
+            stale = (ts - frame_ts) if frame_ts else 86400.0
+            if stale > 60.0 and ts - self._src_warn_ts.get(name, 0.0) > 120.0:
+                self._src_warn_ts[name] = ts
+                err = getattr(src, "_err", None) or "no-frame"
+                self.log(
+                    f"shadow: WARNING: камера {name} — нет кадров {stale:.0f} s "
+                    f"(source err: {str(err)[:80]}) — проверить камеру/поток "
+                    f"(RTSP-слоты? HTTP-эндпоинт?);")
+
     # ------------------------------------------------------------------ DI history
     def _di_history(self, ts: float, prev: list[int], cur: list[int]):
         """Каждое замыкание/размыкание DI0-3 — строка в KPP_DI_EVENTS."""
@@ -313,8 +333,10 @@ class ShadowMonitor:
     # ------------------------------------------------------------------ run
     def run(self):
         self.log("shadow: start (read-only, own LPR)")
+        self._src_warn_ts: dict = {}
         while not self._stop.is_set():
             ts = self.clock()
+            self._src_health(ts)
             bits = self._poll_di()
             di_cur = None
             if bits is not None:

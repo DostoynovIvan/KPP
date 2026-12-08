@@ -218,6 +218,7 @@ class HttpSnapshotSource(FrameSource):
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _fetch(self) -> Optional[bytes]:
+        import base64
         import hashlib
         import http.client
         import re
@@ -231,7 +232,13 @@ class HttpSnapshotSource(FrameSource):
             c.close()
             return r.status, r.getheader("WWW-Authenticate") or "", body
 
-        st, wa, body = req()
+        # сначала Basic (если креды заданы) — Hikvision DS-серии и др.;
+        # на 401 с Digest-челленджем — Digest (MD5, qop-aware, stdlib).
+        if self._user:
+            b64 = base64.b64encode(f"{self._user}:{self._pass}".encode()).decode()
+            st, wa, body = req({"Authorization": "Basic " + b64})
+        else:
+            st, wa, body = req()
         if st == 401 and self._user:
             fields = dict(re.findall(r'(\w+)="([^"]*)"', wa))
             realm, nonce = fields.get("realm", ""), fields.get("nonce", "")
